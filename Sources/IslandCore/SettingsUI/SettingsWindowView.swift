@@ -689,7 +689,7 @@ public struct SettingsWindowView: View {
             VStack(alignment: .leading, spacing: 8) {
                 groupTitle("Microsoft Teams")
                 settingsCard {
-                    settingsToggleRow(title: "Show messages and calls", isOn: $notificationPlugin.teamsEnabled)
+                    settingsToggleRow(title: "Show Teams messages", isOn: $notificationPlugin.teamsEnabled)
                     rowDivider
                     settingsToggleRow(title: "Hide system banner", isOn: $notificationPlugin.hideTeamsBanner)
                 }
@@ -726,8 +726,8 @@ public struct SettingsWindowView: View {
                     simButton(title: "Simulate Slack Message", icon: "number") {
                         notificationPlugin.simulateSlackMessage()
                     }
-                    simButton(title: "Simulate Teams Call", icon: "phone.fill") {
-                        notificationPlugin.simulateTeamsCall()
+                    simButton(title: "Simulate Teams Message", icon: "bubble.left.and.bubble.right.fill") {
+                        notificationPlugin.simulateTeamsMessage()
                     }
                     simButton(title: "Simulate Outlook Email", icon: "envelope.fill") {
                         notificationPlugin.simulateOutlookEmail()

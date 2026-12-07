@@ -254,7 +254,12 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
                 anyVisibleBanner = true
             }
 
-            guard !presentedKeys.contains(banner.key) else { continue }
+            if presentedKeys.contains(banner.key) {
+                if let notification = parsed, notification.canReply {
+                    upgradeReplyCapabilityIfNeeded(for: notification, banner: banner)
+                }
+                continue
+            }
             presentedKeys.insert(banner.key)
             guard let notification = parsed else { continue }
             if isReplying,
@@ -347,7 +352,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         payloadID: String,
         forcedRightWingWidth: CGFloat? = nil
     ) {
-        guard isEnabled, let coordinator else { return }
+        guard isEnabled, coordinator != nil else { return }
         if active?.notification.kind == .incomingCall, notification.kind != .incomingCall { return }
 
         dismissTask?.cancel()
@@ -393,20 +398,78 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             active = nil
         }
 
-        let isCall = notification.kind == .incomingCall
-        let rightWidth = forcedRightWingWidth ?? (isCall ? 44 : Self.messageWingWidth(for: notification, maxAllowedWidth: maxWingWidth))
-        let payload = makeActivityPayload(
-            id: isBrowsingHistory ? "history-\(resolvedEntryID)" : resolvedEntryID,
-            notification: notification,
+        publishActivity(
+            for: notification,
             entryID: resolvedEntryID,
             messages: resolvedMessages,
-            rightWidth: rightWidth
+            isHistory: isBrowsingHistory,
+            forcedRightWingWidth: forcedRightWingWidth
         )
-        coordinator.publishPersistentActivity(payload)
 
+        let isCall = notification.kind == .incomingCall
         if !isCall && !preserveReply && !isBrowsingHistory {
             scheduleDismiss(after: messageDuration)
         }
+    }
+
+    private func upgradeReplyCapabilityIfNeeded(for notification: IslandNotification, banner: RawBanner) {
+        let targetSignature = signature(for: notification)
+
+        if let current = active,
+           signature(for: current.notification) == targetSignature,
+           !current.notification.canReply {
+            var updated = current.notification
+            updated.canReply = true
+            active = ActiveNotification(
+                payloadID: current.payloadID,
+                notification: updated,
+                messages: current.messages,
+                banner: banner
+            )
+            if keepUntilDismissed {
+                bannersByEntryID[current.payloadID] = banner
+            }
+            if !isBrowsingHistory {
+                publishActivity(for: updated, entryID: current.payloadID, messages: current.messages, isHistory: false)
+            }
+        }
+
+        if let index = history.firstIndex(where: {
+            signature(for: $0.notification) == targetSignature && !$0.notification.canReply
+        }) {
+            let entry = history[index]
+            var updated = entry.notification
+            updated.canReply = true
+            history[index] = NotificationHistoryEntry(
+                id: entry.id,
+                notification: updated,
+                messages: entry.messages,
+                receivedAt: entry.receivedAt
+            )
+            bannersByEntryID[entry.id] = banner
+            if isBrowsingHistory, selectedHistoryIndex == index {
+                publishActivity(for: updated, entryID: entry.id, messages: entry.messages, isHistory: true)
+            }
+        }
+    }
+
+    private func publishActivity(
+        for notification: IslandNotification,
+        entryID: String,
+        messages: [NotificationThreadMessage],
+        isHistory: Bool,
+        forcedRightWingWidth: CGFloat? = nil
+    ) {
+        let isCall = notification.kind == .incomingCall
+        let rightWidth = forcedRightWingWidth ?? (isCall ? 44 : Self.messageWingWidth(for: notification, maxAllowedWidth: maxWingWidth))
+        let payload = makeActivityPayload(
+            id: isHistory ? "history-\(entryID)" : entryID,
+            notification: notification,
+            entryID: entryID,
+            messages: messages,
+            rightWidth: rightWidth
+        )
+        coordinator?.publishPersistentActivity(payload)
     }
 
     private func resetReplyState() {
@@ -570,15 +633,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         isBrowsingHistory = true
 
         let entry = history[clamped]
-        let rightWidth = Self.messageWingWidth(for: entry.notification, maxAllowedWidth: maxWingWidth)
-        let payload = makeActivityPayload(
-            id: "history-\(entry.id)",
-            notification: entry.notification,
-            entryID: entry.id,
-            messages: entry.messages,
-            rightWidth: rightWidth
-        )
-        coordinator.publishPersistentActivity(payload)
+        publishActivity(for: entry.notification, entryID: entry.id, messages: entry.messages, isHistory: true)
         if coordinator.posture != .expandedCard {
             coordinator.handleNotchClicked()
         }
@@ -711,10 +766,10 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     public func beginReply() {
         dismissTask?.cancel()
+        _ = displayedBanner?.beginReply()
         isReplying = true
         replyDraft = ""
         coordinator?.isTextInputActive = true
-        _ = displayedBanner?.beginReply()
     }
 
     public func cancelReply() {
@@ -722,6 +777,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         replyDraft = ""
         isSendingReply = false
         coordinator?.isTextInputActive = false
+        displayedBanner?.cancelReply()
         if !isBrowsingHistory, let active, active.notification.kind != .incomingCall {
             scheduleDismiss(after: messageDuration)
         }
@@ -732,13 +788,21 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         guard !trimmed.isEmpty else { return }
 
         isSendingReply = true
+        coordinator?.isTextInputActive = false
+        if let app = NSApp as NSApplication? {
+            app.keyWindow?.resignKey()
+        }
         let success = displayedBanner?.sendReply(trimmed) ?? true
         IslandLogger.system.info("submitReply result: \(success, privacy: .public)")
 
         isSendingReply = false
+        guard success else {
+            coordinator?.isTextInputActive = true
+            return
+        }
+
         isReplying = false
         replyDraft = ""
-        coordinator?.isTextInputActive = false
         dismissCurrent()
     }
 
@@ -784,6 +848,9 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         dismissTask?.cancel()
         widthCalibrationDismissTask?.cancel()
         isCalibratingWidth = false
+        if isReplying {
+            displayedBanner?.cancelReply()
+        }
         resetReplyState()
 
         if let removedID = displayedEntryID {
@@ -851,9 +918,13 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         present(notification, banner: nil, payloadID: "simulated-outlook-\(UUID().uuidString)")
     }
 
-    public func simulateTeamsCall() {
+    public func simulateTeamsMessage() {
         let notification = IslandNotification(
-            appName: "Microsoft Teams", kind: .incomingCall, sender: "Bob", channel: nil, body: "Incoming call"
+            appName: "Microsoft Teams",
+            kind: .message,
+            sender: "Bob Niroomand",
+            channel: "Project Sync",
+            body: "Can we align on the API schema before standup?"
         )
         present(notification, banner: nil, payloadID: "simulated-teams-\(UUID().uuidString)")
     }

@@ -73,6 +73,10 @@ enum NotificationBannerDismisser {
         return pos.x >= strandedThresholdX
     }
 
+    static func hasAnyOffscreenWindow() -> Bool {
+        notificationCenterWindows().contains { isOffscreen($0) }
+    }
+
     private static func notificationCenterWindows() -> [AXUIElement] {
         guard let app = NSWorkspace.shared.runningApplications.first(where: {
             $0.bundleIdentifier == notificationCenterBundleID

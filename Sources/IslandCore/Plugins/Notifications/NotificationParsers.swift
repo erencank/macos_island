@@ -111,8 +111,12 @@ enum BannerTextCleaner {
     }
 
     static func mentionsApp(_ banner: RawBanner, appName: String) -> Bool {
+        mentionsApp(texts: banner.texts, appName: appName)
+    }
+
+    static func mentionsApp(texts: [String], appName: String) -> Bool {
         let lowered = trim(appName).lowercased()
-        return banner.texts.contains { text in
+        return texts.contains { text in
             let value = trim(text).lowercased()
             if value == lowered || value.hasPrefix(lowered + ",") || value.hasPrefix(lowered + " ") || value.hasPrefix(lowered + ":") || value.hasPrefix(lowered + " -") || value.hasPrefix(lowered + " –") {
                 return true

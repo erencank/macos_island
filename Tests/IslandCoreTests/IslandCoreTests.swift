@@ -407,15 +407,19 @@ struct IslandTestsRunner {
             let slackDM = parsers.parse(RawBanner(texts: ["Slack", "Carol", "lunch?"]))
             check(slackDM?.sender == "Carol" && slackDM?.channel == nil, "Slack direct message has no channel")
 
-            let call = parsers.parse(RawBanner(
-                texts: ["Microsoft Teams", "Bob is calling you", "Accept", "Decline"],
-                buttons: [BannerButton(title: "Accept", press: { true }), BannerButton(title: "Decline", press: { true })]
-            ))
-            check(call?.kind == .incomingCall, "Teams banner with call buttons should be an incoming call")
-            check(call?.sender == "Bob", "Teams caller name should be extracted")
-
             let teamsMessage = parsers.parse(RawBanner(texts: ["Microsoft Teams", "Dana", "See you at 3"]))
-            check(teamsMessage?.kind == .message && teamsMessage?.sender == "Dana", "Teams chat banner should be a message")
+            check(teamsMessage?.kind == .message && teamsMessage?.sender == "Dana" && teamsMessage?.channel == nil && teamsMessage?.body == "See you at 3", "Teams DM banner should parse as a message")
+
+            let teamsChannelMessage = parsers.parse(RawBanner(texts: ["Microsoft Teams", "Dana", "Engineering", "Standup starts now"]))
+            check(teamsChannelMessage?.kind == .message && teamsChannelMessage?.sender == "Dana" && teamsChannelMessage?.channel == "Engineering" && teamsChannelMessage?.body == "Standup starts now", "Teams channel banner should parse channel and body as a message")
+
+            let stackedSlack = parsers.parse(RawBanner(texts: [
+                "Slack, bol, engineering, Lydia van Dam: Build passed, stacked",
+                "bol",
+                "engineering",
+                "Lydia van Dam: Build passed"
+            ]))
+            check(stackedSlack?.appName == "Slack" && stackedSlack?.sender == "Lydia van Dam" && stackedSlack?.channel == "#engineering" && stackedSlack?.body == "Build passed", "Stacked Slack banner should parse cleanly")
 
             let email = parsers.parse(RawBanner(texts: ["Microsoft Outlook, Q4 notes, Dana Lee, See attached", "Q4 notes", "Dana Lee", "See attached"]))
             check(email?.kind == .email && email?.sender == "Dana Lee", "Outlook banner should parse as an email from the sender")
@@ -678,16 +682,17 @@ struct IslandTestsRunner {
             let plugin = NotificationBridgePlugin()
             plugin.slackEnabled = true
             plugin.teamsEnabled = true
+            plugin.whatsAppEnabled = true
             plugin.otherAppsEnabled = false
             plugin.start(coordinator: coordinator)
 
             var accepted = false
             let callBanner = RawBanner(
-                texts: ["Microsoft Teams", "Bob is calling you", "Accept", "Decline"],
+                texts: ["WhatsApp", "Bob", "Incoming voice call", "Accept", "Decline"],
                 buttons: [BannerButton(title: "Accept", press: { accepted = true; return true }), BannerButton(title: "Decline", press: { true })]
             )
             plugin.handle(banners: [callBanner])
-            check(coordinator.persistentActivity?.pluginID == plugin.id, "Teams call should publish an activity")
+            check(coordinator.persistentActivity?.pluginID == plugin.id, "WhatsApp call should publish an activity")
             check(coordinator.persistentActivity?.priority == .critical, "Calls should be critical priority")
 
             plugin.handle(banners: [callBanner, RawBanner(texts: ["Slack", "Alice", "hi"])])
@@ -782,6 +787,7 @@ struct IslandTestsRunner {
 
             // Test inline reply lifecycle
             var beginReplyCalled = false
+            var cancelReplyCalled = false
             var replySentText: String?
             let replyableBanner = RawBanner(
                 texts: ["Slack", "Alex", "Can you review this?"],
@@ -789,6 +795,9 @@ struct IslandTestsRunner {
                 beginReply: {
                     beginReplyCalled = true
                     return true
+                },
+                cancelReply: {
+                    cancelReplyCalled = true
                 },
                 sendReply: { text in
                     replySentText = text
@@ -812,6 +821,7 @@ struct IslandTestsRunner {
             plugin.cancelReply()
             check(plugin.isReplying == false, "cancelReply sets isReplying to false")
             check(coordinator.isTextInputActive == false, "cancelReply deactivates isTextInputActive on coordinator")
+            check(cancelReplyCalled == true, "cancelReply invokes banner.cancelReply cleanup closure")
 
             // Begin reply again and submit
             plugin.beginReply()
@@ -842,6 +852,66 @@ struct IslandTestsRunner {
             check(plugin.isReplying == false, "submitReply resets isReplying to false")
             check(coordinator.isTextInputActive == false, "submitReply resets isTextInputActive to false")
             check(coordinator.persistentActivity == nil, "submitReply dismisses current active notification")
+
+            // Failed submitReply preserves draft, keeps reply composer open, and does not dismiss notification
+            var shouldFailReply = true
+            let failingReplyBanner = RawBanner(
+                texts: ["Slack", "Guus", "Focus on MWHR?"],
+                canReply: true,
+                sendReply: { _ in !shouldFailReply }
+            )
+            plugin.handle(banners: [failingReplyBanner])
+            plugin.beginReply()
+            plugin.replyDraft = "Ja prima!"
+            plugin.submitReply()
+            check(plugin.isReplying == true, "Failed submitReply preserves isReplying == true")
+            check(plugin.replyDraft == "Ja prima!", "Failed submitReply preserves typed replyDraft")
+            check(plugin.isSendingReply == false, "Failed submitReply resets isSendingReply")
+            check(coordinator.isTextInputActive == true, "Failed submitReply restores isTextInputActive == true")
+            check(coordinator.persistentActivity != nil, "Failed submitReply does not dismiss active notification")
+            shouldFailReply = false
+            plugin.submitReply()
+            check(plugin.isReplying == false && coordinator.persistentActivity == nil, "Retry after failed submitReply succeeds and dismisses")
+
+            // Simulated Teams message publishes message activity
+            plugin.simulateTeamsMessage()
+            check(coordinator.persistentActivity != nil && coordinator.persistentActivity?.priority == .high, "simulateTeamsMessage publishes message notification")
+            plugin.dismissCurrent()
+
+            // Dismissing mid-reply invokes cancelReply cleanup
+            var dismissCancelCount = 0
+            let dismissMidReplyBanner = RawBanner(
+                texts: ["Slack", "Alex", "Ping"],
+                canReply: true,
+                cancelReply: { dismissCancelCount += 1 }
+            )
+            plugin.handle(banners: [dismissMidReplyBanner])
+            plugin.beginReply()
+            plugin.dismissCurrent()
+            check(dismissCancelCount == 1, "dismissCurrent while replying invokes banner.cancelReply cleanup")
+
+            // Frame-0 WhatsApp banner with canReply=false upgrades to canReply=true when subsequent scan reports it
+            var upgradedSendText: String?
+            let initialWhatsAppBanner = RawBanner(
+                texts: ["\u{200E}WhatsApp, ~ Dyon, Boulderen , Yup", "~ Dyon", "Boulderen ", "Yup"],
+                canReply: false
+            )
+            plugin.handle(banners: [initialWhatsAppBanner])
+            let initialActivityID = coordinator.persistentActivity?.id
+            let upgradedWhatsAppBanner = RawBanner(
+                texts: ["\u{200E}WhatsApp, ~ Dyon, Boulderen , Yup", "~ Dyon", "Boulderen ", "Yup"],
+                canReply: true,
+                sendReply: { text in
+                    upgradedSendText = text
+                    return true
+                }
+            )
+            plugin.handle(banners: [upgradedWhatsAppBanner])
+            check(coordinator.persistentActivity?.id == initialActivityID, "Upgrading canReply updates active activity in place without duplicating")
+            plugin.beginReply()
+            plugin.replyDraft = "Omw!"
+            plugin.submitReply()
+            check(upgradedSendText == "Omw!", "Upgraded banner delivers reply after frame-0 canReply=false transitioned to true")
 
             // Test keepUntilDismissed history & swipe navigation
             check(plugin.keepUntilDismissed == false, "keepUntilDismissed defaults to false")
@@ -939,6 +1009,18 @@ struct IslandTestsRunner {
             plugin.clearAllHistory()
             check(plugin.history.isEmpty, "clearAllHistory empties kept notifications")
             check(coordinator.keptNotificationCount == 0, "Coordinator badge count resets to 0")
+
+            // Kept history entry also upgrades canReply when subsequent scan exposes reply action
+            let frame0Slack = RawBanner(texts: ["Slack", "Dyon", "See you there"], canReply: false)
+            plugin.handle(banners: [frame0Slack])
+            check(plugin.history.first?.notification.canReply == false, "Initial history entry has canReply == false")
+            let frame1Slack = RawBanner(texts: ["Slack", "Dyon", "See you there"], canReply: true)
+            plugin.handle(banners: [frame1Slack])
+            check(plugin.history.count == 1 && plugin.history.first?.notification.canReply == true, "Subsequent scan upgrades kept history entry canReply to true")
+            if let entry = plugin.history.first {
+                check(plugin.canReply(to: entry.notification, entryID: entry.id) == true, "canReply returns true for upgraded history entry")
+            }
+            plugin.clearAllHistory()
 
             // Test thread grouping across consecutive DMs and group messages
             var waMsg1Sent: String?

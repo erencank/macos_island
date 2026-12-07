@@ -20,6 +20,7 @@ public struct RawBanner {
     public let pressBanner: () -> Bool
     public let hideBanner: () -> Void
     public let beginReply: () -> Bool
+    public let cancelReply: () -> Void
     public let sendReply: (String) -> Bool
 
     public init(
@@ -30,6 +31,7 @@ public struct RawBanner {
         pressBanner: @escaping () -> Bool = { false },
         hideBanner: @escaping () -> Void = {},
         beginReply: @escaping () -> Bool = { false },
+        cancelReply: @escaping () -> Void = {},
         sendReply: @escaping (String) -> Bool = { _ in false }
     ) {
         self.texts = texts
@@ -39,6 +41,7 @@ public struct RawBanner {
         self.pressBanner = pressBanner
         self.hideBanner = hideBanner
         self.beginReply = beginReply
+        self.cancelReply = cancelReply
         self.sendReply = sendReply
     }
 
