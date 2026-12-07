@@ -138,7 +138,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     private let parsers = NotificationParserSet()
     private let openURLHandler: (URL) -> Bool
     private weak var coordinator: NotchStateCoordinator?
-    private var seenRecordIDs = Set<Int64>()
+    private var seenRecordKeys = Set<String>()
     private var recentSignatures: [String: Date] = [:]
     private var active: ActiveNotification?
     private var actionsByEntryID: [String: BannerActions] = [:]
@@ -263,7 +263,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         coordinator?.notificationHistoryActions = nil
         coordinator?.unregisterExpandedSwipeHandler(for: id)
         coordinator?.unregisterHoverExitHandler(for: id)
-        seenRecordIDs = []
+        seenRecordKeys = []
         recentSignatures = [:]
         actionsByEntryID = [:]
         history = []
@@ -307,15 +307,15 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         let resolveActions = actionsProvider ?? { [scanner] record in
             let appName = self.parsers.parse(record)?.appName
                 ?? GenericNotificationParser.resolveAppName(forBundleID: record.bundleID)
-            return scanner.actions(appName: appName, matchingTexts: record.matchingTexts)
+            return scanner.actions(appName: appName, bundleID: record.bundleID, matchingTexts: record.matchingTexts)
         }
 
         var anyHiddenBanner = false
         var anyVisibleBanner = false
 
         for record in records {
-            guard !seenRecordIDs.contains(record.recID) else { continue }
-            seenRecordIDs.insert(record.recID)
+            guard !seenRecordKeys.contains(record.uuid) else { continue }
+            seenRecordKeys.insert(record.uuid)
 
             guard let notification = notification(for: record) else { continue }
 
@@ -346,7 +346,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             }
 
             guard !isRecentDuplicate(notification) else { continue }
-            let payloadID = "db-\(record.recID)-\(UUID().uuidString)"
+            let payloadID = "db-\(record.uuid)-\(UUID().uuidString)"
             present(notification, actions: actions, payloadID: payloadID)
         }
 
@@ -921,16 +921,23 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     }
 
     private func activateApp(bundleID: String?, named name: String) {
-        if let bundleID {
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                $0.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame
-            }), running.activate() {
-                return
+        let runningByBundle = bundleID.flatMap { targetID in
+            NSWorkspace.shared.runningApplications.first {
+                $0.bundleIdentifier?.caseInsensitiveCompare(targetID) == .orderedSame
             }
-            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-                return
-            }
+        }
+        let appURL = bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+            ?? runningByBundle?.bundleURL
+
+        if let appURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
+        }
+
+        if let runningByBundle, runningByBundle.activate() {
+            return
         }
 
         let target = BannerTextCleaner.trim(name)
@@ -938,7 +945,11 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             guard let localized = $0.localizedName else { return false }
             return BannerTextCleaner.trim(localized).caseInsensitiveCompare(target) == .orderedSame
         }
-        if running?.activate() != true {
+        if let url = running?.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: config)
+        } else if running?.activate() != true {
             IslandLogger.system.error("Notification bridge could not activate source app")
         }
     }

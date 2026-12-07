@@ -16,6 +16,7 @@ public struct NotificationCategoryAction: Equatable, Sendable {
 /// Structured notification record read from macOS Notification Center's SQLite database (`db2/db`).
 public struct DatabaseNotificationRecord: Equatable, Sendable {
     public let recID: Int64
+    public let uuid: String
     public let bundleID: String
     public let deliveredDate: Date
     public let identifier: String?
@@ -29,6 +30,7 @@ public struct DatabaseNotificationRecord: Equatable, Sendable {
 
     public init(
         recID: Int64,
+        uuid: String? = nil,
         bundleID: String,
         deliveredDate: Date = Date(),
         identifier: String? = nil,
@@ -41,6 +43,7 @@ public struct DatabaseNotificationRecord: Equatable, Sendable {
         categoryActions: [NotificationCategoryAction] = []
     ) {
         self.recID = recID
+        self.uuid = uuid ?? "\(recID)"
         self.bundleID = bundleID
         self.deliveredDate = deliveredDate
         self.identifier = identifier

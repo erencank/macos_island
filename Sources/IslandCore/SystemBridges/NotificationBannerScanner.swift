@@ -81,7 +81,7 @@ public final class NotificationBannerScanner {
     }
 
     /// Builds on-demand Accessibility actions for a database notification record.
-    public func actions(appName: String, matchingTexts: [String]) -> BannerActions {
+    public func actions(appName: String, bundleID: String? = nil, matchingTexts: [String]) -> BannerActions {
         BannerActions(
             isBannerAlive: {
                 guard AXIsProcessTrusted() else { return false }
@@ -89,7 +89,7 @@ public final class NotificationBannerScanner {
             },
             pressBanner: {
                 guard AXIsProcessTrusted() else { return false }
-                return Self.pressMatchingBanner(appName: appName, matchingTexts: matchingTexts)
+                return Self.pressMatchingBanner(appName: appName, bundleID: bundleID, matchingTexts: matchingTexts)
             },
             hideBanner: {
                 guard AXIsProcessTrusted() else { return }
@@ -401,10 +401,14 @@ public final class NotificationBannerScanner {
         return false
     }
 
+    private static let knownAppPrefixes: Set<String> = [
+        "slack", "whatsapp", "microsoft teams", "teams", "microsoft outlook", "outlook", "mail", "messages"
+    ]
+
     private static func matchScore(candidateTexts: [String], appName: String, targetTexts: [String]) -> Int? {
         let appLower = BannerTextCleaner.trim(appName).lowercased()
         let candidateApp = appPrefix(from: candidateTexts)
-        if !appLower.isEmpty && !candidateApp.isEmpty {
+        if !appLower.isEmpty && !candidateApp.isEmpty && knownAppPrefixes.contains(candidateApp) {
             let appMatches = candidateApp == appLower
                 || appLower.contains(candidateApp)
                 || candidateApp.contains(appLower)
@@ -456,12 +460,29 @@ public final class NotificationBannerScanner {
         return nil
     }
 
-    private static func pressMatchingBanner(appName: String, matchingTexts: [String]) -> Bool {
+    private static func isTargetAppFrontmost(bundleID: String?, appName: String) -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+        if let bundleID,
+           let frontBundleID = frontmost.bundleIdentifier,
+           frontBundleID.caseInsensitiveCompare(bundleID) == .orderedSame {
+            return true
+        }
+        let target = BannerTextCleaner.trim(appName)
+        if !target.isEmpty, let localized = frontmost.localizedName {
+            return BannerTextCleaner.trim(localized).caseInsensitiveCompare(target) == .orderedSame
+        }
+        return false
+    }
+
+    private static func pressMatchingBanner(appName: String, bundleID: String?, matchingTexts: [String]) -> Bool {
         isPerformingBannerAction = true
         defer { isPerformingBannerAction = false }
 
         let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
         NotificationBannerDismisser.restoreWindowsOnscreen()
+        if wasOffscreen {
+            Thread.sleep(forTimeInterval: 0.04)
+        }
 
         if var live = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
             if findInputElement(in: live.element) != nil || findButton(in: live.element, matching: hideDetailsKeywords) != nil {
@@ -472,15 +493,23 @@ public final class NotificationBannerScanner {
                 }
             }
 
+            let pressed: Bool
             if stackSubroles.contains(live.subrole) {
-                if let unstacked = expandStackAndMatch(live, appName: appName, matchingTexts: matchingTexts),
-                   press(unstacked.element) {
-                    Thread.sleep(forTimeInterval: 0.12)
+                if let unstacked = expandStackAndMatch(live, appName: appName, matchingTexts: matchingTexts) {
+                    pressed = press(unstacked.element)
+                } else {
+                    pressed = false
+                }
+            } else {
+                pressed = press(live.element)
+            }
+
+            if pressed {
+                Thread.sleep(forTimeInterval: 0.15)
+                if isTargetAppFrontmost(bundleID: bundleID, appName: appName)
+                    || preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) == nil {
                     return true
                 }
-            } else if press(live.element) {
-                Thread.sleep(forTimeInterval: 0.12)
-                return true
             }
         }
 

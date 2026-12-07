@@ -660,20 +660,25 @@ struct IslandTestsRunner {
                     sqlite3_finalize(stmt)
                 }
 
-                func insertRecord(recID: Int64, appID: Int64, bundleID: String, req: [String: Any]) {
+                func insertRecord(recID: Int64, appID: Int64, bundleID: String, req: [String: Any], deliveredOffset: TimeInterval = 0) {
                     let plist: [String: Any] = [
                         "app": bundleID,
-                        "date": Date().timeIntervalSinceReferenceDate,
+                        "date": Date().timeIntervalSinceReferenceDate + deliveredOffset,
                         "req": req
                     ]
                     let data = try! PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+                    var uuidBytes = UUID().uuid
+                    let uuidData = Data(bytes: &uuidBytes, count: MemoryLayout.size(ofValue: uuidBytes))
                     var stmt: OpaquePointer?
-                    sqlite3_prepare_v2(db, "INSERT INTO record (rec_id, app_id, delivered_date, presented, style, data) VALUES (?, ?, ?, 1, 1, ?);", -1, &stmt, nil)
+                    sqlite3_prepare_v2(db, "INSERT INTO record (rec_id, app_id, uuid, delivered_date, presented, style, data) VALUES (?, ?, ?, ?, 1, 1, ?);", -1, &stmt, nil)
                     sqlite3_bind_int64(stmt, 1, recID)
                     sqlite3_bind_int64(stmt, 2, appID)
-                    sqlite3_bind_double(stmt, 3, Date().timeIntervalSinceReferenceDate)
+                    _ = uuidData.withUnsafeBytes { bytes in
+                        sqlite3_bind_blob(stmt, 3, bytes.baseAddress, Int32(uuidData.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_bind_double(stmt, 4, Date().timeIntervalSinceReferenceDate + deliveredOffset)
                     _ = data.withUnsafeBytes { bytes in
-                        sqlite3_bind_blob(stmt, 4, bytes.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                        sqlite3_bind_blob(stmt, 5, bytes.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
                     }
                     sqlite3_step(stmt)
                     sqlite3_finalize(stmt)
@@ -742,9 +747,20 @@ struct IslandTestsRunner {
                     check(fetched[3].recID == 5 && fetched[3].canReply == false, "Outlook record resolves canReply=false")
                 }
 
+                // Clearing Notification Center empties `record` and resets SQLite `rec_id` back to 1
+                check(sqlite3_exec(db, "DELETE FROM record;", nil, nil, nil) == SQLITE_OK, "Cleared record table")
+                insertRecord(recID: 1, appID: 4, bundleID: "com.microsoft.outlook", req: [
+                    "cate": "OLAlertsNotificationCategorydentifier",
+                    "titl": "Testing 123",
+                    "subt": "Erencan Kanmaz",
+                    "body": "Hello after clearing Notification Center"
+                ], deliveredOffset: 5.0)
+                let afterReset = monitor.fetchNewRecords()
+                check(afterReset.count == 1 && afterReset[0].recID == 1 && afterReset[0].title == "Testing 123", "New notification with reused rec_id=1 after clearing DB is still emitted")
+
                 let dumpText = monitor.dumpRecentRecords(limit: 5)
-                check(dumpText.contains("req.iden: E03S0LWNZUH|msg|C0481QZFTUM"), "DB dump renders req.iden")
-                check(dumpText.contains("REPLY_ACTION(Reply, textInput=true)"), "DB dump renders category actions")
+                check(dumpText.contains("Testing 123"), "DB dump renders recent record")
+                check(dumpText.contains("Delete(Delete, textInput=false)") || dumpText.contains("OLAlertsNotificationActionIdentifier(Delete, textInput=false)"), "DB dump renders category actions")
             }
 
             print("  [PASS] testNotificationDatabaseMonitor")

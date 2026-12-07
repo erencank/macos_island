@@ -13,7 +13,7 @@ public final class NotificationDatabaseMonitor {
 
     private let databaseURL: URL
     private let stateQueue = DispatchQueue(label: "com.island.notification-db-monitor", qos: .userInitiated)
-    private var lastSeenRecID: Int64 = 0
+    private var seenKeys = Set<String>()
     private var categoryCache: [CategoryKey: [NotificationCategoryAction]] = [:]
     private var isRunning = false
     private var directorySource: DispatchSourceFileSystemObject?
@@ -157,17 +157,28 @@ public final class NotificationDatabaseMonitor {
         return db
     }
 
+    private func recordKey(recID: Int64, uuidData: Data?, deliveredDate: Double) -> String {
+        if let uuidData, !uuidData.isEmpty {
+            return uuidData.map { String(format: "%02x", $0) }.joined()
+        }
+        return "rec-\(recID)-\(deliveredDate)"
+    }
+
     private func initializeWatermarkAndCategoriesLocked() {
         guard let db = openReadOnlyConnection() else { return }
         defer { sqlite3_close(db) }
 
         categoryCache = loadCategories(from: db)
+        seenKeys.removeAll()
 
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(rec_id), 0) FROM record;", -1, &stmt, nil) == SQLITE_OK,
+        if sqlite3_prepare_v2(db, "SELECT rec_id, uuid, delivered_date FROM record;", -1, &stmt, nil) == SQLITE_OK,
            let stmt {
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                lastSeenRecID = sqlite3_column_int64(stmt, 0)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let recID = sqlite3_column_int64(stmt, 0)
+                let uuidData = columnData(stmt, index: 1)
+                let deliveredRaw = sqlite3_column_double(stmt, 2)
+                seenKeys.insert(recordKey(recID: recID, uuidData: uuidData, deliveredDate: deliveredRaw))
             }
             sqlite3_finalize(stmt)
         }
@@ -182,33 +193,33 @@ public final class NotificationDatabaseMonitor {
         }
 
         let sql = """
-            SELECT r.rec_id, a.identifier, r.delivered_date, r.data
+            SELECT r.rec_id, r.uuid, a.identifier, r.delivered_date, r.data
             FROM record r
             JOIN app a ON r.app_id = a.app_id
-            WHERE r.rec_id > ?
-            ORDER BY r.rec_id ASC;
+            ORDER BY r.delivered_date ASC, r.rec_id ASC;
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return []
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, lastSeenRecID)
 
         var results: [DatabaseNotificationRecord] = []
-        var maxRecID = lastSeenRecID
         var reloadedCategories = false
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             let recID = sqlite3_column_int64(stmt, 0)
-            if recID > maxRecID {
-                maxRecID = recID
-            }
-            let appIdentifier = columnString(stmt, index: 1) ?? ""
-            let deliveredRaw = sqlite3_column_double(stmt, 2)
+            let uuidData = columnData(stmt, index: 1)
+            let appIdentifier = columnString(stmt, index: 2) ?? ""
+            let deliveredRaw = sqlite3_column_double(stmt, 3)
+
+            let key = recordKey(recID: recID, uuidData: uuidData, deliveredDate: deliveredRaw)
+            guard !seenKeys.contains(key) else { continue }
+            seenKeys.insert(key)
+
             let deliveredDate = Date(timeIntervalSinceReferenceDate: deliveredRaw)
 
-            guard let blob = columnData(stmt, index: 3),
+            guard let blob = columnData(stmt, index: 4),
                   let plist = try? PropertyListSerialization.propertyList(from: blob, options: [], format: nil) as? [String: Any] else {
                 continue
             }
@@ -220,18 +231,19 @@ public final class NotificationDatabaseMonitor {
             let categoryID = req["cate"] as? String
             var actions: [NotificationCategoryAction] = []
             if let categoryID {
-                let key = CategoryKey(bundleID: bundleID.lowercased(), categoryID: categoryID)
-                if let cached = categoryCache[key] {
+                let categoryKey = CategoryKey(bundleID: bundleID.lowercased(), categoryID: categoryID)
+                if let cached = categoryCache[categoryKey] {
                     actions = cached
                 } else if !reloadedCategories {
                     reloadedCategories = true
                     categoryCache = loadCategories(from: db)
-                    actions = categoryCache[key] ?? []
+                    actions = categoryCache[categoryKey] ?? []
                 }
             }
 
             let record = DatabaseNotificationRecord(
                 recID: recID,
+                uuid: key,
                 bundleID: bundleID,
                 deliveredDate: deliveredDate,
                 identifier: req["iden"] as? String,
@@ -246,7 +258,6 @@ public final class NotificationDatabaseMonitor {
             results.append(record)
         }
 
-        lastSeenRecID = maxRecID
         return results
     }
 
