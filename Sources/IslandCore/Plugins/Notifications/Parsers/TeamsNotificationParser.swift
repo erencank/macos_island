@@ -3,33 +3,41 @@ import Foundation
 public struct TeamsNotificationParser: AppNotificationParser {
     public static let appName = "Microsoft Teams"
     public var appName: String { Self.appName }
-    private static let appAliases = ["microsoft teams", "teams"]
+    public let bundleIdentifiers: Set<String> = ["com.microsoft.teams2", "com.microsoft.teams"]
 
     public init() {}
 
-    public func parse(_ banner: RawBanner) -> IslandNotification? {
-        guard let alias = Self.appAliases.first(where: { BannerTextCleaner.mentionsApp(banner, appName: $0) }) else {
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        let title = BannerTextCleaner.trim(record.title ?? "")
+        let subtitle = BannerTextCleaner.trim(record.subtitle ?? "")
+        let body = BannerTextCleaner.trim(record.body ?? "")
+
+        let hasJoinWithoutReply = !record.canReply
+            && record.categoryActions.contains { $0.title.caseInsensitiveCompare("Join") == .orderedSame }
+        if hasJoinWithoutReply && body.isEmpty {
             return nil
         }
-        let content = BannerTextCleaner.contentTexts(of: banner, appName: alias)
-            .filter { $0.caseInsensitiveCompare(appName) != .orderedSame }
-        guard let sender = content.first else { return nil }
 
-        let channel: String? = if content.count >= 3 {
-            content[1].caseInsensitiveCompare(sender) == .orderedSame ? nil : content[1]
+        let sender = !title.isEmpty ? title : subtitle
+        guard !sender.isEmpty else { return nil }
+
+        let channel = (!subtitle.isEmpty && subtitle.caseInsensitiveCompare(sender) != .orderedSame) ? subtitle : nil
+        let threadKey: String?
+        if let nativeThread = record.threadIdentifier.map(BannerTextCleaner.trim), !nativeThread.isEmpty {
+            threadKey = "teams|\(nativeThread)"
         } else {
-            nil
+            threadKey = IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
         }
-        let body = content.count > 1 ? content[content.count - 1] : ""
 
         return IslandNotification(
             appName: appName,
+            bundleID: record.bundleID,
             kind: .message,
             sender: sender,
             channel: channel,
             body: body,
-            canReply: banner.canReply,
-            threadKey: IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
+            canReply: record.canReply,
+            threadKey: threadKey
         )
     }
 }

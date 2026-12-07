@@ -3,60 +3,61 @@ import Foundation
 public struct WhatsAppNotificationParser: AppNotificationParser {
     public static let appName = "WhatsApp"
     public var appName: String { Self.appName }
-    private static let callMarkers = [
-        "incoming voice call", "incoming video call", "is calling",
-        "calling you", "inkomende spraakoproep", "inkomende video-oproep"
+    public let bundleIdentifiers: Set<String> = ["net.whatsapp.whatsapp"]
+
+    private static let callActionIDs: Set<String> = [
+        "accept-call", "end-and-accept-call", "decline-call", "decline-pending-call"
     ]
-    private static let callButtonMarkers = ["accept", "decline", "answer", "reject", "accepteren", "weiger"]
 
     public init() {}
 
-    /// WhatsApp banners expose `[app, sender, groupName, message]` for group chats
-    /// and `[app, sender, message]` for direct 1-on-1 chats.
-    public func parse(_ banner: RawBanner) -> IslandNotification? {
-        guard BannerTextCleaner.mentionsApp(banner, appName: appName) else { return nil }
-        let content = BannerTextCleaner.contentTexts(of: banner, appName: appName)
-        guard let sender = content.first else { return nil }
-
-        let joined = content.joined(separator: " ").lowercased()
-        let hasCallButtons = banner.buttons.contains { button in
-            Self.callButtonMarkers.contains { button.title.lowercased().contains($0) }
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        if record.categoryIdentifier == "launch-app" || record.identifier == "mac-app-updated" {
+            return nil
         }
-        if hasCallButtons || Self.callMarkers.contains(where: { joined.contains($0) }) {
+
+        let title = BannerTextCleaner.trim(record.title ?? "")
+        let subtitle = BannerTextCleaner.trim(record.subtitle ?? "")
+        let body = BannerTextCleaner.trim(record.body ?? "")
+        let categoryLower = (record.categoryIdentifier ?? "").lowercased()
+
+        let isCall = (categoryLower.contains("incoming") && categoryLower.contains("call"))
+            || record.categoryActions.contains(where: { Self.callActionIDs.contains($0.id.lowercased()) })
+
+        if isCall {
+            let caller = !title.isEmpty ? title : "WhatsApp"
             return IslandNotification(
                 appName: appName,
+                bundleID: record.bundleID,
                 kind: .incomingCall,
-                sender: sender,
+                sender: caller,
                 channel: nil,
                 body: "Incoming call",
                 canReply: false
             )
         }
 
-        if content.count >= 3 {
-            let group = content[1]
-            let body = content[content.count - 1]
-            let channel = group.caseInsensitiveCompare(sender) == .orderedSame ? nil : group
-            return IslandNotification(
-                appName: appName,
-                kind: .message,
-                sender: sender,
-                channel: channel,
-                body: body,
-                canReply: banner.canReply,
-                threadKey: IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
-            )
+        guard !subtitle.isEmpty || !body.isEmpty else { return nil }
+        let sender = !title.isEmpty ? title : subtitle
+        guard !sender.isEmpty else { return nil }
+
+        let channel = (!subtitle.isEmpty && subtitle.caseInsensitiveCompare(sender) != .orderedSame) ? subtitle : nil
+        let threadKey: String?
+        if let nativeThread = record.threadIdentifier.map(BannerTextCleaner.trim), !nativeThread.isEmpty {
+            threadKey = "whatsapp|\(nativeThread)"
+        } else {
+            threadKey = IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
         }
 
-        let body = content.count > 1 ? content[content.count - 1] : ""
         return IslandNotification(
             appName: appName,
+            bundleID: record.bundleID,
             kind: .message,
             sender: sender,
-            channel: nil,
+            channel: channel,
             body: body,
-            canReply: banner.canReply,
-            threadKey: IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: nil)
+            canReply: record.canReply,
+            threadKey: threadKey
         )
     }
 }

@@ -23,7 +23,8 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("CoreWLAN"),
                 .linkedFramework("IOBluetooth"),
-                .linkedFramework("ApplicationServices")
+                .linkedFramework("ApplicationServices"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .executableTarget(

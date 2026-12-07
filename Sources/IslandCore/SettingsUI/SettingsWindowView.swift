@@ -639,6 +639,44 @@ public struct SettingsWindowView: View {
     private var appNotificationsPane: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
+                groupTitle("Permissions")
+                settingsCard {
+                    HStack(spacing: 12) {
+                        Image(systemName: notificationPlugin.hasFullDiskAccess ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(notificationPlugin.hasFullDiskAccess ? SettingsTheme.accentTeal : .orange)
+                            .frame(width: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(notificationPlugin.hasFullDiskAccess ? "Full Disk Access granted" : "Full Disk Access required")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(.white.opacity(0.92))
+                            Text(
+                                notificationPlugin.hasFullDiskAccess
+                                    ? "Reading notifications directly from Notification Center's database."
+                                    : "Island needs Full Disk Access to read notifications and deep-link into conversations."
+                            )
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.55))
+                        }
+
+                        Spacer()
+
+                        if !notificationPlugin.hasFullDiskAccess {
+                            Button("Grant Full Disk Access…") {
+                                FullDiskAccessManager.shared.openFullDiskAccessSettings()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 groupTitle("General")
                 settingsCard {
                     settingsMasterToggleRow(
@@ -737,6 +775,9 @@ public struct SettingsWindowView: View {
                     }
                     simButton(title: "Dump Notification Tree", icon: "doc.text.magnifyingglass") {
                         notificationPlugin.revealAccessibilityTreeDump()
+                    }
+                    simButton(title: "Dump Notification DB", icon: "cylinder.split.1x2") {
+                        notificationPlugin.revealDatabaseDump()
                     }
                 }
             }

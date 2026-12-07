@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IOBluetooth
+import SQLite3
 import SwiftUI
 @testable import IslandCore
 
@@ -393,263 +394,360 @@ struct IslandTestsRunner {
 
             let parsers = NotificationParserSet()
 
-            let slackChannel = RawBanner(texts: ["Slack, Alice (#general), Standup moved", "Slack", "Alice (#general)", "Standup moved", "now"])
-            let slack = parsers.parse(slackChannel)
-            check(slack?.appName == "Slack", "Slack banner should be recognised")
-            check(slack?.sender == "Alice", "Slack sender should exclude the channel suffix")
-            check(slack?.channel == "#general", "Slack channel should be extracted from parentheses")
-            check(slack?.body == "Standup moved", "Slack body should be the last content text")
-            check(slack?.headline == "Alice · #general", "Slack headline should join sender and channel")
+            let slackChannelRecord = DatabaseNotificationRecord(
+                recID: 1,
+                bundleID: "com.tinyspeck.slackmacgap",
+                identifier: "E03S0LWNZUH|msg|C0481QZFTUM|1796647495.371119|1796646954.436869",
+                threadIdentifier: "E03S0LWNZUH|msg|C0481QZFTUM",
+                categoryIdentifier: "CATEGORY_648636724514100322",
+                title: "bol",
+                subtitle: "#team-stock-allocation-alerts",
+                body: "Lydia van Dam: ah okay!",
+                canReply: true
+            )
+            let slack = parsers.parse(slackChannelRecord)
+            check(slack?.appName == "Slack", "Slack record should be recognised")
+            check(slack?.bundleID == "com.tinyspeck.slackmacgap", "Slack bundleID preserved")
+            check(slack?.sender == "Lydia van Dam", "Slack sender extracted from body prefix")
+            check(slack?.channel == "#team-stock-allocation-alerts", "Slack channel preserved")
+            check(slack?.body == "ah okay!", "Slack body stripped of sender prefix")
+            check(slack?.headline == "Lydia van Dam · #team-stock-allocation-alerts", "Slack headline joins sender and channel")
+            check(slack?.canReply == true, "Slack canReply comes from database record")
+            check(slack?.threadKey == "slack|E03S0LWNZUH|msg|C0481QZFTUM", "Slack uses native threadIdentifier")
+            check(
+                slack?.deepLinkURL == URL(string: "slack://channel?team=E03S0LWNZUH&id=C0481QZFTUM&message=1796647495.371119&thread_ts=1796646954.436869"),
+                "Slack deepLinkURL includes team, channel, message, and thread_ts"
+            )
 
-            let slackIn = parsers.parse(RawBanner(texts: ["Slack", "Bob in #dev", "ship it"]))
-            check(slackIn?.sender == "Bob" && slackIn?.channel == "#dev", "Slack 'X in #channel' title should parse")
+            let slackUnprefixedChannel = parsers.parse(DatabaseNotificationRecord(
+                recID: 2,
+                bundleID: "com.tinyspeck.slackmacgap",
+                identifier: "E03S0LWNZUH|msg|C0CJ72PG1JQ|1796637905.105549",
+                threadIdentifier: "E03S0LWNZUH|msg|C0CJ72PG1JQ",
+                title: "bol",
+                subtitle: "engineering",
+                body: "Lydia van Dam: Build passed",
+                canReply: true
+            ))
+            check(slackUnprefixedChannel?.channel == "#engineering", "Unprefixed Slack channel gets # prefix")
+            check(
+                slackUnprefixedChannel?.deepLinkURL == URL(string: "slack://channel?team=E03S0LWNZUH&id=C0CJ72PG1JQ&message=1796637905.105549"),
+                "Slack deepLinkURL omits thread_ts when not present in req.iden"
+            )
 
-            let slackDM = parsers.parse(RawBanner(texts: ["Slack", "Carol", "lunch?"]))
-            check(slackDM?.sender == "Carol" && slackDM?.channel == nil, "Slack direct message has no channel")
-
-            let teamsMessage = parsers.parse(RawBanner(texts: ["Microsoft Teams", "Dana", "See you at 3"]))
-            check(teamsMessage?.kind == .message && teamsMessage?.sender == "Dana" && teamsMessage?.channel == nil && teamsMessage?.body == "See you at 3", "Teams DM banner should parse as a message")
-
-            let teamsChannelMessage = parsers.parse(RawBanner(texts: ["Microsoft Teams", "Dana", "Engineering", "Standup starts now"]))
-            check(teamsChannelMessage?.kind == .message && teamsChannelMessage?.sender == "Dana" && teamsChannelMessage?.channel == "Engineering" && teamsChannelMessage?.body == "Standup starts now", "Teams channel banner should parse channel and body as a message")
-
-            let stackedSlack = parsers.parse(RawBanner(texts: [
-                "Slack, bol, engineering, Lydia van Dam: Build passed, stacked",
-                "bol",
-                "engineering",
-                "Lydia van Dam: Build passed"
-            ]))
-            check(stackedSlack?.appName == "Slack" && stackedSlack?.sender == "Lydia van Dam" && stackedSlack?.channel == "#engineering" && stackedSlack?.body == "Build passed", "Stacked Slack banner should parse cleanly")
-
-            let email = parsers.parse(RawBanner(texts: ["Microsoft Outlook, Q4 notes, Dana Lee, See attached", "Q4 notes", "Dana Lee", "See attached"]))
-            check(email?.kind == .email && email?.sender == "Dana Lee", "Outlook banner should parse as an email from the sender")
-            check(email?.headline == "Dana Lee", "Email headline should be the sender only")
-            check(email?.title == "Q4 notes", "Email title should be the subject")
-            check(email?.body == "See attached", "Email body should be the preview without duplicating the subject")
-            let noPreview = parsers.parse(RawBanner(texts: ["Microsoft Outlook, Lunch?, Dana Lee", "Lunch?", "Dana Lee"]))
-            check(noPreview?.title == "Lunch?", "Email without preview should carry subject in title")
-            check(noPreview?.body == "", "Email without preview should have empty body")
-            check(parsers.parse(RawBanner(texts: ["Microsoft Outlook", "Weekly sync", "Starts in 5 minutes"])) == nil, "Outlook calendar reminders are ignored")
-
-            let realOutlook = parsers.parse(RawBanner(texts: [
-                "Microsoft Outlook, Re: Test hello world, Erencan Kanmaz, CAUTION: This email originated from outside. Hillo",
-                "Re: Test hello world",
-                "Erencan Kanmaz",
-                "CAUTION: This email originated from outside. Hillo"
-            ]))
-            check(realOutlook?.kind == .email, "Captured real Outlook banner should parse as an email")
-            check(realOutlook?.sender == "Erencan Kanmaz", "Captured Outlook banner sender is the subtitle")
-            check(realOutlook?.title == "Re: Test hello world", "Captured Outlook banner title is the subject")
-            check(realOutlook?.subtext == "Re: Test hello world", "Captured Outlook banner subtext is the subject")
-            check(realOutlook?.body == "CAUTION: This email originated from outside. Hillo", "Captured Outlook banner body is the preview text")
-
-            let replyOutlook = parsers.parse(RawBanner(texts: [
-                "Microsoft Outlook, Re: Testing 123, Alex Rivera, Sounds good On Sat, 7 Nov 2026, 15:40 Alex Rivera, <alex@example.com> wrote: How is the rollout going?, stacked",
-                "Re: Testing 123",
-                "Alex Rivera",
-                "Sounds good On Sat, 7 Nov 2026, 15:40 Alex Rivera, <alex@example.com> wrote: How is the rollout going?"
-            ]))
-            check(replyOutlook?.title == "Re: Testing 123", "Reply Outlook email subject parsed")
-            check(replyOutlook?.sender == "Alex Rivera", "Reply Outlook email sender parsed")
-            check(replyOutlook?.body == "Sounds good On Sat, 7 Nov 2026, 15:40 Alex Rivera, <alex@example.com> wrote: How is the rollout going?", "Reply Outlook email preserves full body even when sender name is quoted")
-
-            let whatsAppGroup = parsers.parse(RawBanner(texts: [
-                "\u{200E}WhatsApp, Sam Carter, Weekend Plans, See you all at 7!",
-                "Sam Carter",
-                "Weekend Plans",
-                "See you all at 7!"
-            ]))
-            check(whatsAppGroup?.appName == "WhatsApp", "WhatsApp parser recognizes U+200E prefixed banner")
-            check(whatsAppGroup?.sender == "Sam Carter", "WhatsApp group sender extracted")
-            check(whatsAppGroup?.channel == "Weekend Plans", "WhatsApp group name extracted as channel")
-            check(whatsAppGroup?.headline == "Sam Carter · Weekend Plans", "WhatsApp group headline combines sender and group")
-            check(whatsAppGroup?.body == "See you all at 7!", "WhatsApp group message body extracted")
-
-            let whatsAppDirect = parsers.parse(RawBanner(texts: [
-                "WhatsApp, Sam Carter, Hey are you around?",
-                "Sam Carter",
-                "Hey are you around?"
-            ]))
-            check(whatsAppDirect?.sender == "Sam Carter", "WhatsApp direct sender extracted")
-            check(whatsAppDirect?.channel == nil, "WhatsApp direct message has nil channel")
-            check(whatsAppDirect?.body == "Hey are you around?", "WhatsApp direct message body extracted")
-
-            let whatsAppCall = parsers.parse(RawBanner(texts: [
-                "WhatsApp",
-                "Sam Carter",
-                "Incoming voice call"
-            ]))
-            check(whatsAppCall?.kind == .incomingCall && whatsAppCall?.sender == "Sam Carter", "WhatsApp voice call recognized as incomingCall")
-
-            let modernSlack = parsers.parse(RawBanner(texts: [
-                "Slack, acme, acme-team-25, Alex Rivera: Hey team the latest update is ready",
-                "acme",
-                "acme-team-25",
-                "Alex Rivera: Hey team the latest update is ready"
-            ]))
-            check(modernSlack?.appName == "Slack", "Modern Slack banner recognized")
-            check(modernSlack?.sender == "Alex Rivera", "Sender extracted from message prefix")
-            check(modernSlack?.channel == "#acme-team-25", "Channel formatted with hashtag")
-            check(modernSlack?.body == "Hey team the latest update is ready", "Message body stripped of sender prefix")
-            check(modernSlack?.headline == "Alex Rivera · #acme-team-25", "Headline contains sender and channel")
-            check(modernSlack?.subtext == "Hey team the latest update is ready", "Subtext contains message text")
-
-            let slackGroup = parsers.parse(RawBanner(texts: [
-                "Slack, acme, Alex Rivera, Jordan Lee, Alex Rivera: Looking into it now",
-                "acme",
-                "Alex Rivera, Jordan Lee",
-                "Alex Rivera: Looking into it now"
-            ]))
+            let slackGroup = parsers.parse(DatabaseNotificationRecord(
+                recID: 3,
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "acme",
+                subtitle: "Alex Rivera, Jordan Lee",
+                body: "Alex Rivera: Looking into it now"
+            ))
             check(slackGroup?.sender == "Alex Rivera", "Group DM sender extracted")
             check(slackGroup?.channel == "Alex Rivera, Jordan Lee", "Group DM channel preserved")
             check(slackGroup?.body == "Looking into it now", "Group DM body extracted")
 
-            let slack1on1 = parsers.parse(RawBanner(texts: [
-                "Slack, acme, Alex Rivera, Alex Rivera: Looking into it now",
-                "acme",
-                "Alex Rivera",
-                "Alex Rivera: Looking into it now"
-            ]))
+            let slack1on1 = parsers.parse(DatabaseNotificationRecord(
+                recID: 4,
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "acme",
+                subtitle: "Alex Rivera",
+                body: "Alex Rivera: Looking into it now"
+            ))
             check(slack1on1?.sender == "Alex Rivera", "1-on-1 DM sender extracted")
             check(slack1on1?.channel == nil, "1-on-1 DM has no channel")
             check(slack1on1?.headline == "Alex Rivera", "Headline is sender only")
             check(slack1on1?.subtext == "Looking into it now", "Subtext is message")
 
-            let slackDirectNoColon = parsers.parse(RawBanner(texts: [
-                "Slack, bol, Guus Eijsvogels, Hier lijkt wat mis te gaan",
-                "bol",
-                "Guus Eijsvogels",
-                "Hier lijkt wat mis te gaan"
-            ]))
+            let slackDirectNoColon = parsers.parse(DatabaseNotificationRecord(
+                recID: 5,
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Guus Eijsvogels",
+                body: "Hier lijkt wat mis te gaan"
+            ))
             check(slackDirectNoColon?.sender == "Guus Eijsvogels", "Direct DM sender extracted without colon")
             check(slackDirectNoColon?.channel == nil, "Direct DM has no channel")
-            check(slackDirectNoColon?.headline == "Guus Eijsvogels", "Direct DM headline is sender only")
             check(slackDirectNoColon?.subtext == "Hier lijkt wat mis te gaan", "Direct DM subtext is message body")
 
-            // Test Tray & Relative Timestamp Detection
-            check(BannerTextCleaner.isRelativeTimeMarker("1m ago"), "Relative '1m ago' recognized")
-            check(BannerTextCleaner.isRelativeTimeMarker("10m ago"), "Relative '10m ago' recognized")
-            check(BannerTextCleaner.isRelativeTimeMarker("10 min. geleden"), "Dutch relative time recognized")
-            check(BannerTextCleaner.isRelativeTimeMarker("gisteren"), "Dutch yesterday recognized")
-            check(BannerTextCleaner.isRelativeTimeMarker("yesterday"), "English yesterday recognized")
-            check(!BannerTextCleaner.isRelativeTimeMarker("now"), "'now' is not relative past time")
-            check(!BannerTextCleaner.isRelativeTimeMarker("nu"), "'nu' is not relative past time")
-
-            check(BannerTextCleaner.isClockTimeMarker("14:32"), "Clock time 14:32 recognized")
-            check(BannerTextCleaner.isClockTimeMarker("2:45 PM"), "Clock time 2:45 PM recognized")
-            check(!BannerTextCleaner.isClockTimeMarker("Meeting at 14:32"), "Inline clock time not mistaken for label")
-
-            let trayHoveredSlack = RawBanner(
-                texts: [
-                    "Slack, bol, Guus Eijsvogels, Lydia van Dam, Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                    "bol",
-                    "Guus Eijsvogels, Lydia van Dam",
-                    "Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                    "Show Details", "Reply", "Close"
-                ],
-                buttons: [BannerButton(title: "Show Details", press: { true }), BannerButton(title: "Close", press: { true })]
-            )
-            check(BannerTextCleaner.isTrayItem(trayHoveredSlack), "Hovered tray Slack notification recognized as tray item")
-
-            let trayHoveredOutlook = RawBanner(
-                texts: [
-                    "Microsoft Outlook, Re: Test hello world, Erencan Kanmaz, Content here",
-                    "Re: Test hello world",
-                    "Erencan Kanmaz",
-                    "Content here",
-                    "Show Details", "Delete", "Close"
-                ],
-                buttons: [BannerButton(title: "Show Details", press: { true }), BannerButton(title: "Delete", press: { true })]
-            )
-            check(BannerTextCleaner.isTrayItem(trayHoveredOutlook), "Hovered tray Outlook notification recognized as tray item")
-
-            let liveSlackWithDetailsWord = RawBanner(
-                texts: [
-                    "Slack, bol, Guus Eijsvogels, Here are the project details",
-                    "bol",
-                    "Guus Eijsvogels",
-                    "Here are the project details"
-                ]
-            )
-            check(!BannerTextCleaner.isTrayItem(liveSlackWithDetailsWord), "Live message mentioning details word is not classified as tray item")
-            check(parsers.parse(liveSlackWithDetailsWord)?.subtext == "Here are the project details", "Live message body parsed cleanly")
-
-            check(parsers.parse(RawBanner(texts: ["Mail", "Eve", "Hello"])) == nil, "Unknown apps are not handled by app parsers")
-            check(parsers.parseGeneric(RawBanner(texts: ["Mail", "Eve", "Hello"]))?.appName == "Mail", "Generic parser should use first text as app name")
-
-            // Inline reply parsing & chrome filtering
-            let expandedWhatsAppReply = RawBanner(
-                texts: [
-                    "WhatsApp, ~ Alexandre, Boulderen , 18:30?",
-                    "~ Alexandre",
-                    "Boulderen ",
-                    "18:30?",
-                    "More Actions…",
-                    "Hide Details",
-                    "Send"
-                ],
+            let teamsMessage = parsers.parse(DatabaseNotificationRecord(
+                recID: 6,
+                bundleID: "com.microsoft.teams2",
+                categoryIdentifier: "actions:",
+                title: "Dana",
+                body: "See you at 3",
                 canReply: true
-            )
-            let parsedWhatsApp = parsers.parse(expandedWhatsAppReply)
-            check(parsedWhatsApp?.canReply == true, "Parsed WhatsApp notification inherits canReply")
-            check(parsedWhatsApp?.sender == "~ Alexandre", "Expanded WhatsApp sender parsed cleanly without chrome")
-            check(parsedWhatsApp?.body == "18:30?", "Expanded WhatsApp body parsed cleanly without Send or Hide Details chrome")
+            ))
+            check(teamsMessage?.kind == .message && teamsMessage?.sender == "Dana" && teamsMessage?.channel == nil && teamsMessage?.body == "See you at 3" && teamsMessage?.canReply == true, "Teams DM record should parse as replyable message")
 
-            let outlookWithDetails = RawBanner(
-                texts: [
-                    "Microsoft Outlook, Team Standup, Alex, Meeting in 10m",
-                    "Team Standup",
-                    "Alex",
-                    "Meeting in 10m"
-                ],
+            let teamsChannelMessage = parsers.parse(DatabaseNotificationRecord(
+                recID: 7,
+                bundleID: "com.microsoft.teams2",
+                categoryIdentifier: "actions:",
+                title: "Dana",
+                subtitle: "Engineering",
+                body: "Standup starts now",
+                canReply: true
+            ))
+            check(teamsChannelMessage?.kind == .message && teamsChannelMessage?.sender == "Dana" && teamsChannelMessage?.channel == "Engineering" && teamsChannelMessage?.body == "Standup starts now", "Teams channel record should parse channel and body")
+
+            let teamsJoinOnly = parsers.parse(DatabaseNotificationRecord(
+                recID: 8,
+                bundleID: "com.microsoft.teams2",
+                categoryIdentifier: "actions:Join,Message,",
+                title: "Weekly Sync",
+                body: "",
+                canReply: false,
+                categoryActions: [NotificationCategoryAction(id: "0", title: "Join", isTextInput: false)]
+            ))
+            check(teamsJoinOnly == nil, "Teams empty-body Join-only meeting alert is ignored")
+
+            let email = parsers.parse(DatabaseNotificationRecord(
+                recID: 9,
+                bundleID: "com.microsoft.outlook",
+                categoryIdentifier: "OLAlertsNotificationCategorydentifier",
+                title: "Q4 notes",
+                subtitle: "Dana Lee",
+                body: "See attached",
                 canReply: false
-            )
-            let parsedOutlook = parsers.parse(outlookWithDetails)
-            check(parsedOutlook?.canReply == false, "Outlook email notification is never replyable")
+            ))
+            check(email?.kind == .email && email?.sender == "Dana Lee", "Outlook record should parse as an email from the sender")
+            check(email?.headline == "Dana Lee", "Email headline should be the sender only")
+            check(email?.title == "Q4 notes", "Email title should be the subject")
+            check(email?.body == "See attached", "Email body should be the preview")
+            check(email?.canReply == false, "Outlook email is never replyable")
 
-            let expandedSlackReply = RawBanner(
-                texts: [
-                    "Slack, bol, Lydia van Dam, Nice, ik ga er morgen even doorheen.",
-                    "bol",
-                    "Lydia van Dam",
-                    "Nice, ik ga er morgen even doorheen.",
-                    "More Actions…",
-                    "Hide Details",
-                    "Reply"
-                ],
-                buttons: [
-                    BannerButton(title: "More Actions…", press: { true }),
-                    BannerButton(title: "Hide Details", press: { true }),
-                    BannerButton(title: "Reply", press: { true })
-                ],
+            let noPreview = parsers.parse(DatabaseNotificationRecord(
+                recID: 10,
+                bundleID: "com.microsoft.outlook",
+                title: "Lunch?",
+                subtitle: "Dana Lee"
+            ))
+            check(noPreview?.title == "Lunch?", "Email without preview carries subject in title")
+            check(noPreview?.body == "", "Email without preview has empty body")
+
+            let outlookReminder = parsers.parse(DatabaseNotificationRecord(
+                recID: 11,
+                bundleID: "com.microsoft.outlook",
+                categoryIdentifier: "OLAlertsNotificationRemindersWithJoinCategoryIdentifier",
+                title: "Weekly sync",
+                subtitle: "Starts in 5 minutes",
+                categoryActions: [NotificationCategoryAction(id: "OLAlertsNotificationSnoozeActionIdentifier", title: "Snooze", isTextInput: false)]
+            ))
+            check(outlookReminder == nil, "Outlook calendar reminders are ignored by category")
+
+            let whatsAppGroup = parsers.parse(DatabaseNotificationRecord(
+                recID: 12,
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "message",
+                title: "\u{200E}Sam Carter",
+                subtitle: "Weekend Plans",
+                body: "See you all at 7!",
+                canReply: true
+            ))
+            check(whatsAppGroup?.appName == "WhatsApp", "WhatsApp parser recognizes WhatsApp record")
+            check(whatsAppGroup?.sender == "Sam Carter", "WhatsApp group sender trimmed of U+200E")
+            check(whatsAppGroup?.channel == "Weekend Plans", "WhatsApp group name extracted as channel")
+            check(whatsAppGroup?.headline == "Sam Carter · Weekend Plans", "WhatsApp group headline combines sender and group")
+            check(whatsAppGroup?.body == "See you all at 7!", "WhatsApp group message body extracted")
+            check(whatsAppGroup?.canReply == true, "WhatsApp message inherits canReply from category")
+
+            let whatsAppDirect = parsers.parse(DatabaseNotificationRecord(
+                recID: 13,
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "message",
+                title: "Sam Carter",
+                body: "Hey are you around?",
+                canReply: true
+            ))
+            check(whatsAppDirect?.sender == "Sam Carter" && whatsAppDirect?.channel == nil && whatsAppDirect?.body == "Hey are you around?", "WhatsApp DM parsed cleanly")
+
+            let whatsAppCall = parsers.parse(DatabaseNotificationRecord(
+                recID: 14,
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "incoming-voice-call",
+                title: "Sam Carter",
+                body: "Incoming voice call",
+                canReply: false,
+                categoryActions: [
+                    NotificationCategoryAction(id: "accept-call", title: "Accept", isTextInput: false),
+                    NotificationCategoryAction(id: "decline-call", title: "Decline", isTextInput: false)
+                ]
+            ))
+            check(whatsAppCall?.kind == .incomingCall && whatsAppCall?.sender == "Sam Carter" && whatsAppCall?.canReply == false, "WhatsApp voice call category recognized as incomingCall")
+
+            let whatsAppUpdate = parsers.parse(DatabaseNotificationRecord(
+                recID: 15,
+                bundleID: "net.whatsapp.whatsapp",
+                identifier: "mac-app-updated",
+                categoryIdentifier: "launch-app",
+                title: "Updated to version 2.26.48.19"
+            ))
+            check(whatsAppUpdate == nil, "WhatsApp launch-app update alert is ignored")
+
+            let unknownRecord = DatabaseNotificationRecord(
+                recID: 16,
+                bundleID: "com.apple.mail",
+                title: "Eve",
+                body: "Hello",
                 canReply: true
             )
-            let parsedExpandedSlack = parsers.parse(expandedSlackReply)
-            check(parsedExpandedSlack?.canReply == true, "Expanded Slack notification preserves canReply")
-            check(parsedExpandedSlack?.sender == "Lydia van Dam", "Expanded Slack sender parsed cleanly without chrome")
-            check(parsedExpandedSlack?.body == "Nice, ik ga er morgen even doorheen.", "Expanded Slack body strips More Actions, Hide Details, and Reply chrome")
-
-            let localizedExpandedSlack = RawBanner(
-                texts: ["Slack", "Alex", "Hallo!", "Weitere Aktionen…", "Details ausblenden", "Antworten"],
-                canReply: true
-            )
-            let parsedLocalizedSlack = parsers.parse(localizedExpandedSlack)
-            check(parsedLocalizedSlack?.body == "Hallo!", "Expanded Slack body strips localized action chrome")
+            check(parsers.parse(unknownRecord) == nil, "Unknown bundle IDs are not handled by app parsers")
+            let genericMail = parsers.parseGeneric(unknownRecord)
+            check(genericMail?.bundleID == "com.apple.mail" && genericMail?.sender == "Eve" && genericMail?.body == "Hello" && genericMail?.canReply == true, "Generic parser parses unknown bundle IDs cleanly")
 
             // Thread keys for conversation grouping
-            let slackDMThread = parsers.parse(RawBanner(texts: ["Slack, bol, Lydia van Dam, Hey", "bol", "Lydia van Dam", "Hey"]))
-            let slackChannelThread = parsers.parse(RawBanner(texts: ["Slack, bol, engineering, Bob: Build passed", "bol", "engineering", "Bob: Build passed"]))
-            let whatsAppDMThread = parsers.parse(RawBanner(texts: ["WhatsApp", "Alex", "Ping"]))
-            let whatsAppGroupNotif = parsers.parse(RawBanner(texts: ["WhatsApp", "Sam", "Weekend Plans", "Hi!"]))
-            let whatsAppCallNotif = parsers.parse(RawBanner(texts: ["WhatsApp", "Sam", "Incoming voice call"]))
+            let slackDMThread = parsers.parse(DatabaseNotificationRecord(recID: 17, bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "Lydia van Dam", body: "Hey"))
+            let slackChannelThread = parsers.parse(DatabaseNotificationRecord(recID: 18, bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "engineering", body: "Bob: Build passed"))
+            let whatsAppDMThread = parsers.parse(DatabaseNotificationRecord(recID: 19, bundleID: "net.whatsapp.whatsapp", categoryIdentifier: "message", title: "Alex", body: "Ping"))
+            let whatsAppGroupThread = parsers.parse(DatabaseNotificationRecord(recID: 20, bundleID: "net.whatsapp.whatsapp", categoryIdentifier: "message", title: "Sam", subtitle: "Weekend Plans", body: "Hi!"))
             check(slackDMThread?.threadKey == "slack|dm|lydia van dam", "Slack DM threadKey groups by sender")
             check(slackChannelThread?.threadKey == "slack|channel|#engineering", "Slack channel threadKey groups by channel")
             check(whatsAppDMThread?.threadKey == "whatsapp|dm|alex", "WhatsApp DM threadKey groups by sender")
-            check(whatsAppGroupNotif?.threadKey == "whatsapp|channel|weekend plans", "WhatsApp group threadKey groups by group channel")
-            check(whatsAppCallNotif?.threadKey == nil, "Incoming call has nil threadKey")
-            check(parsedOutlook?.threadKey == nil, "Outlook email has nil threadKey")
+            check(whatsAppGroupThread?.threadKey == "whatsapp|channel|weekend plans", "WhatsApp group threadKey groups by group channel")
+            check(whatsAppCall?.threadKey == nil, "Incoming call has nil threadKey")
+            check(email?.threadKey == nil, "Outlook email has nil threadKey")
 
             print("  [PASS] testNotificationParsers")
+        }
+
+        // NotificationDatabaseMonitor SQLite & binary plist decoding test
+        do {
+            let tempDBURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("island-test-notif-\(UUID().uuidString).db")
+            defer {
+                try? FileManager.default.removeItem(at: tempDBURL)
+                try? FileManager.default.removeItem(atPath: tempDBURL.path + "-wal")
+                try? FileManager.default.removeItem(atPath: tempDBURL.path + "-shm")
+            }
+
+            var db: OpaquePointer?
+            let openResult = sqlite3_open(tempDBURL.path, &db)
+            check(openResult == SQLITE_OK && db != nil, "Temporary SQLite notification DB created")
+
+            if let db {
+                defer { sqlite3_close(db) }
+                let schemaSQL = """
+                    CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);
+                    CREATE TABLE categories (app_id INTEGER PRIMARY KEY, categories BLOB);
+                    CREATE TABLE record (
+                        rec_id INTEGER PRIMARY KEY,
+                        app_id INTEGER,
+                        uuid BLOB,
+                        data BLOB,
+                        request_date REAL,
+                        request_last_date REAL,
+                        delivered_date REAL,
+                        presented INTEGER,
+                        style INTEGER,
+                        snooze_fire_date REAL
+                    );
+                    INSERT INTO app (app_id, identifier) VALUES (1, 'com.tinyspeck.slackmacgap');
+                    INSERT INTO app (app_id, identifier) VALUES (2, 'com.microsoft.teams2');
+                    INSERT INTO app (app_id, identifier) VALUES (3, 'net.whatsapp.whatsapp');
+                    INSERT INTO app (app_id, identifier) VALUES (4, 'com.microsoft.outlook');
+                    """
+                check(sqlite3_exec(db, schemaSQL, nil, nil, nil) == SQLITE_OK, "SQLite fixture schema created")
+
+                func insertCategories(appID: Int64, list: [[String: Any]]) {
+                    let data = try! PropertyListSerialization.data(fromPropertyList: list, format: .binary, options: 0)
+                    var stmt: OpaquePointer?
+                    sqlite3_prepare_v2(db, "INSERT INTO categories (app_id, categories) VALUES (?, ?);", -1, &stmt, nil)
+                    sqlite3_bind_int64(stmt, 1, appID)
+                    _ = data.withUnsafeBytes { bytes in
+                        sqlite3_bind_blob(stmt, 2, bytes.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_step(stmt)
+                    sqlite3_finalize(stmt)
+                }
+
+                func insertRecord(recID: Int64, appID: Int64, bundleID: String, req: [String: Any]) {
+                    let plist: [String: Any] = [
+                        "app": bundleID,
+                        "date": Date().timeIntervalSinceReferenceDate,
+                        "req": req
+                    ]
+                    let data = try! PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+                    var stmt: OpaquePointer?
+                    sqlite3_prepare_v2(db, "INSERT INTO record (rec_id, app_id, delivered_date, presented, style, data) VALUES (?, ?, ?, 1, 1, ?);", -1, &stmt, nil)
+                    sqlite3_bind_int64(stmt, 1, recID)
+                    sqlite3_bind_int64(stmt, 2, appID)
+                    sqlite3_bind_double(stmt, 3, Date().timeIntervalSinceReferenceDate)
+                    _ = data.withUnsafeBytes { bytes in
+                        sqlite3_bind_blob(stmt, 4, bytes.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_step(stmt)
+                    sqlite3_finalize(stmt)
+                }
+
+                insertCategories(appID: 1, list: [
+                    ["id": "CATEGORY_648636724514100322", "acts": [["id": "REPLY_ACTION", "ti": "Reply", "st": 1]]]
+                ])
+                insertCategories(appID: 2, list: [
+                    ["id": "actions:", "acts": [["id": "textInput", "ti": "Reply", "st": 1]]]
+                ])
+                insertCategories(appID: 3, list: [
+                    ["id": "message", "acts": [["id": "reply", "ti": "Reply", "st": 1]]],
+                    ["id": "message-react-only", "acts": []]
+                ])
+                insertCategories(appID: 4, list: [
+                    ["id": "OLAlertsNotificationCategorydentifier", "acts": [["id": "OLAlertsNotificationActionIdentifier", "ti": "Delete", "op": 0]]]
+                ])
+
+                // Pre-existing historical row should be skipped by startup watermark
+                insertRecord(recID: 1, appID: 1, bundleID: "com.tinyspeck.slackmacgap", req: [
+                    "iden": "E03S0LWNZUH|msg|C0481QZFTUM|100.1",
+                    "cate": "CATEGORY_648636724514100322",
+                    "titl": "bol",
+                    "subt": "#general",
+                    "body": "Old: should not replay"
+                ])
+
+                let monitor = NotificationDatabaseMonitor(databaseURL: tempDBURL)
+                monitor.start()
+                defer { monitor.stop() }
+                check(monitor.fetchNewRecords().isEmpty, "Startup watermark prevents replaying pre-existing records")
+
+                insertRecord(recID: 2, appID: 1, bundleID: "com.tinyspeck.slackmacgap", req: [
+                    "iden": "E03S0LWNZUH|msg|C0481QZFTUM|1796647495.371119|1796646954.436869",
+                    "thre": "E03S0LWNZUH|msg|C0481QZFTUM",
+                    "cate": "CATEGORY_648636724514100322",
+                    "titl": "bol",
+                    "subt": "#team-stock-allocation-alerts",
+                    "body": "Lydia van Dam: ah okay!"
+                ])
+                insertRecord(recID: 3, appID: 2, bundleID: "com.microsoft.teams2", req: [
+                    "cate": "actions:",
+                    "titl": "Bob Niroomand",
+                    "subt": "Project Sync",
+                    "body": "Align before standup?"
+                ])
+                insertRecord(recID: 4, appID: 3, bundleID: "net.whatsapp.whatsapp", req: [
+                    "cate": "message-react-only",
+                    "titl": "Alex",
+                    "body": "Reacted 👍"
+                ])
+                insertRecord(recID: 5, appID: 4, bundleID: "com.microsoft.outlook", req: [
+                    "cate": "OLAlertsNotificationCategorydentifier",
+                    "titl": "Q4 Plan",
+                    "subt": "Dana Lee",
+                    "body": "Please review"
+                ])
+
+                let fetched = monitor.fetchNewRecords()
+                check(fetched.count == 4, "Fetched 4 new records above watermark")
+                if fetched.count == 4 {
+                    check(fetched[0].recID == 2 && fetched[0].canReply == true, "Slack record resolves canReply=true from categories")
+                    check(fetched[1].recID == 3 && fetched[1].canReply == true, "Teams record resolves canReply=true from categories")
+                    check(fetched[2].recID == 4 && fetched[2].canReply == false, "WhatsApp message-react-only resolves canReply=false")
+                    check(fetched[3].recID == 5 && fetched[3].canReply == false, "Outlook record resolves canReply=false")
+                }
+
+                let dumpText = monitor.dumpRecentRecords(limit: 5)
+                check(dumpText.contains("req.iden: E03S0LWNZUH|msg|C0481QZFTUM"), "DB dump renders req.iden")
+                check(dumpText.contains("REPLY_ACTION(Reply, textInput=true)"), "DB dump renders category actions")
+            }
+
+            print("  [PASS] testNotificationDatabaseMonitor")
         }
 
         // Notification bridge plugin
@@ -678,90 +776,138 @@ struct IslandTestsRunner {
                 }
             }
 
+            var openedURLs: [URL] = []
+            let dummyDBURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("island-unused-test-\(UUID().uuidString).db")
             let coordinator = NotchStateCoordinator()
-            let plugin = NotificationBridgePlugin()
+            let plugin = NotificationBridgePlugin(
+                dbMonitor: NotificationDatabaseMonitor(databaseURL: dummyDBURL),
+                fullDiskAccess: FullDiskAccessManager(databaseURL: dummyDBURL),
+                openURLHandler: { url in
+                    openedURLs.append(url)
+                    return true
+                }
+            )
             plugin.slackEnabled = true
             plugin.teamsEnabled = true
             plugin.whatsAppEnabled = true
             plugin.otherAppsEnabled = false
             plugin.start(coordinator: coordinator)
 
+            var nextRecID: Int64 = 1
+            func makeRecord(
+                bundleID: String,
+                identifier: String? = nil,
+                threadIdentifier: String? = nil,
+                categoryIdentifier: String? = nil,
+                title: String? = nil,
+                subtitle: String? = nil,
+                body: String? = nil,
+                canReply: Bool = false
+            ) -> DatabaseNotificationRecord {
+                defer { nextRecID += 1 }
+                return DatabaseNotificationRecord(
+                    recID: nextRecID,
+                    bundleID: bundleID,
+                    identifier: identifier,
+                    threadIdentifier: threadIdentifier,
+                    categoryIdentifier: categoryIdentifier,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    canReply: canReply
+                )
+            }
+
             var accepted = false
-            let callBanner = RawBanner(
-                texts: ["WhatsApp", "Bob", "Incoming voice call", "Accept", "Decline"],
-                buttons: [BannerButton(title: "Accept", press: { accepted = true; return true }), BannerButton(title: "Decline", press: { true })]
+            let callRecord = makeRecord(
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "incoming-voice-call",
+                title: "Bob",
+                body: "Incoming voice call"
             )
-            plugin.handle(banners: [callBanner])
+            let callActions = BannerActions(
+                isBannerAlive: { true },
+                acceptCall: { accepted = true; return true },
+                declineCall: { true }
+            )
+            plugin.handle(records: [callRecord], actionsProvider: { _ in callActions })
             check(coordinator.persistentActivity?.pluginID == plugin.id, "WhatsApp call should publish an activity")
             check(coordinator.persistentActivity?.priority == .critical, "Calls should be critical priority")
 
-            plugin.handle(banners: [callBanner, RawBanner(texts: ["Slack", "Alice", "hi"])])
+            plugin.handle(records: [
+                makeRecord(bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "Alice", body: "hi")
+            ], actionsProvider: { _ in BannerActions() })
             check(coordinator.persistentActivity?.priority == .critical, "A message must not replace an active call")
 
             plugin.acceptCurrent()
-            check(accepted, "Accept should press the banner's Accept button")
+            check(accepted, "Accept should invoke acceptCall action")
             check(coordinator.persistentActivity == nil, "Activity should clear after accepting")
 
             plugin.slackEnabled = false
-            plugin.handle(banners: [RawBanner(texts: ["Slack", "Zed", "ignored"])])
+            plugin.handle(records: [
+                makeRecord(bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "Zed", body: "ignored")
+            ], actionsProvider: { _ in BannerActions() })
             check(coordinator.persistentActivity == nil, "Disabled app should not publish")
-
             plugin.slackEnabled = true
 
             var hideCalls = 0
             plugin.hideOutlookBanner = true
-            plugin.handle(banners: [RawBanner(texts: ["Microsoft Outlook", "S", "Dana", "P"], hideBanner: { hideCalls += 1 })])
+            let outlookRec1 = makeRecord(bundleID: "com.microsoft.outlook", title: "S", subtitle: "Dana", body: "P")
+            plugin.handle(records: [outlookRec1], actionsProvider: { _ in
+                BannerActions(hideBanner: { hideCalls += 1 })
+            })
             check(hideCalls == 1, "Banner should be hidden once when hide option is enabled")
             plugin.hideOutlookBanner = false
-            plugin.handle(banners: [])
-            plugin.handle(banners: [RawBanner(texts: ["Microsoft Outlook", "S", "Dana", "P"], hideBanner: { hideCalls += 1 })])
+            let outlookRec2 = makeRecord(bundleID: "com.microsoft.outlook", title: "S2", subtitle: "Dana", body: "P2")
+            plugin.handle(records: [outlookRec2], actionsProvider: { _ in
+                BannerActions(hideBanner: { hideCalls += 1 })
+            })
             check(hideCalls == 1, "Banner must not be hidden when hide option is disabled")
             plugin.dismissCurrent()
-            plugin.handle(banners: [])
 
+            // Duplicate recID must not be processed or hidden again
             plugin.hideOutlookBanner = true
-            plugin.handle(banners: [RawBanner(
-                texts: ["Microsoft Outlook", "S", "Dana", "P"],
-                buttons: [BannerButton(title: "Close", press: { true })],
-                hideBanner: { hideCalls += 1 }
-            )])
-            check(hideCalls == 1, "Re-exposed identical notification must not be dismissed or presented again")
-            check(coordinator.persistentActivity == nil, "Re-exposed identical notification must not publish")
+            plugin.handle(records: [outlookRec2], actionsProvider: { _ in
+                BannerActions(hideBanner: { hideCalls += 1 })
+            })
+            check(hideCalls == 1, "Duplicate recID must not be dismissed or presented again")
+            check(coordinator.persistentActivity == nil, "Duplicate recID must not publish")
             plugin.hideOutlookBanner = false
 
             plugin.outlookEnabled = false
-            plugin.handle(banners: [RawBanner(texts: ["Microsoft Outlook", "Subject", "Dana", "Preview"])])
+            plugin.handle(records: [
+                makeRecord(bundleID: "com.microsoft.outlook", title: "Subject", subtitle: "Dana", body: "Preview")
+            ], actionsProvider: { _ in BannerActions() })
             check(coordinator.persistentActivity == nil, "Disabled Outlook should not publish")
             plugin.outlookEnabled = true
-            plugin.handle(banners: [])
-            plugin.handle(banners: [RawBanner(texts: ["Microsoft Outlook", "Subject", "Dana", "Preview"])])
+            plugin.handle(records: [
+                makeRecord(bundleID: "com.microsoft.outlook", title: "Subject", subtitle: "Dana", body: "Preview")
+            ], actionsProvider: { _ in BannerActions() })
             check(coordinator.persistentActivity?.priority == .high, "Outlook email should publish with high priority")
             plugin.dismissCurrent()
 
-            let historicalSlack = RawBanner(texts: [
-                "Slack, bol, Guus Eijsvogels, Lydia van Dam, Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                "bol",
-                "Guus Eijsvogels, Lydia van Dam",
-                "Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                "4m ago"
-            ], hideBanner: { hideCalls += 1 })
-            plugin.hideSlackBanner = true
-            plugin.handle(banners: [historicalSlack])
-            check(coordinator.persistentActivity == nil, "Historical notification with '4m ago' should be ignored")
-            check(hideCalls == 1, "Historical notification should not trigger hideBanner")
-
-            let hoveredSlack = RawBanner(texts: [
-                "Slack, bol, Guus Eijsvogels, Lydia van Dam, Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                "bol",
-                "Guus Eijsvogels, Lydia van Dam",
-                "Guus Eijsvogels: Voelt sketchy op vrijdagmiddag",
-                "Show Details", "Reply", "Close"
-            ], buttons: [BannerButton(title: "Show Details", press: { true }), BannerButton(title: "Close", press: { true })],
-            hideBanner: { hideCalls += 1 })
-            plugin.handle(banners: [hoveredSlack])
-            check(coordinator.persistentActivity == nil, "Hovered tray card with 'Show Details' should be ignored")
-            check(hideCalls == 1, "Hovered tray card should not trigger hideBanner")
-            plugin.hideSlackBanner = false
+            // openCurrent prefers deepLinkURL without needing pressBanner
+            var pressBannerCalls = 0
+            let deepLinkSlack = makeRecord(
+                bundleID: "com.tinyspeck.slackmacgap",
+                identifier: "E03S0LWNZUH|msg|C0481QZFTUM|1796647495.371119|1796646954.436869",
+                threadIdentifier: "E03S0LWNZUH|msg|C0481QZFTUM",
+                title: "bol",
+                subtitle: "#team-stock-allocation-alerts",
+                body: "Lydia van Dam: Check this",
+                canReply: true
+            )
+            plugin.handle(records: [deepLinkSlack], actionsProvider: { _ in
+                BannerActions(pressBanner: { pressBannerCalls += 1; return false })
+            })
+            plugin.openCurrent()
+            check(
+                openedURLs == [URL(string: "slack://channel?team=E03S0LWNZUH&id=C0481QZFTUM&message=1796647495.371119&thread_ts=1796646954.436869")!],
+                "openCurrent opens Slack deepLinkURL directly"
+            )
+            check(pressBannerCalls == 0, "openCurrent skips AX pressBanner when deepLinkURL succeeds")
+            check(coordinator.persistentActivity == nil, "openCurrent dismisses current notification")
 
             let emailNotif = IslandNotification(appName: "Microsoft Outlook", kind: .email, sender: "Sarah Connor", title: "Q4 planning", channel: nil, body: "See attached")
             let computedWidth = NotificationBridgePlugin.messageWingWidth(for: emailNotif, maxAllowedWidth: 185)
@@ -789,9 +935,15 @@ struct IslandTestsRunner {
             var beginReplyCalled = false
             var cancelReplyCalled = false
             var replySentText: String?
-            let replyableBanner = RawBanner(
-                texts: ["Slack", "Alex", "Can you review this?"],
-                canReply: true,
+            let replyableRecord = makeRecord(
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Alex",
+                body: "Can you review this?",
+                canReply: true
+            )
+            let replyActions = BannerActions(
+                isBannerAlive: { true },
                 beginReply: {
                     beginReplyCalled = true
                     return true
@@ -804,14 +956,14 @@ struct IslandTestsRunner {
                     return true
                 }
             )
-            plugin.handle(banners: [replyableBanner])
-            check(coordinator.persistentActivity != nil, "Replyable banner should publish persistent activity")
+            plugin.handle(records: [replyableRecord], actionsProvider: { _ in replyActions })
+            check(coordinator.persistentActivity != nil, "Replyable record should publish persistent activity")
 
             // Begin reply
             plugin.beginReply()
             check(plugin.isReplying == true, "beginReply sets isReplying to true")
             check(coordinator.isTextInputActive == true, "beginReply activates isTextInputActive on coordinator")
-            check(beginReplyCalled == true, "beginReply invokes banner.beginReply closure")
+            check(beginReplyCalled == true, "beginReply invokes actions.beginReply closure")
 
             // Hover exit should NOT collapse while isTextInputActive is true
             coordinator.handleHoverExited()
@@ -821,46 +973,29 @@ struct IslandTestsRunner {
             plugin.cancelReply()
             check(plugin.isReplying == false, "cancelReply sets isReplying to false")
             check(coordinator.isTextInputActive == false, "cancelReply deactivates isTextInputActive on coordinator")
-            check(cancelReplyCalled == true, "cancelReply invokes banner.cancelReply cleanup closure")
+            check(cancelReplyCalled == true, "cancelReply invokes actions.cancelReply cleanup closure")
 
             // Begin reply again and submit
             plugin.beginReply()
             plugin.replyDraft = "  LGTM!  "
-
-            // Mutated expanded banner arriving while replying must keep draft, hide banner if configured, and update banner reference
-            plugin.hideSlackBanner = true
-            var mutatedHideCalls = 0
-            var mutatedReplySentText: String?
-            let mutatedExpandedBanner = RawBanner(
-                texts: ["Slack", "Alex", "Can you review this?", "Hide Details", "Reply"],
-                canReply: true,
-                hideBanner: { mutatedHideCalls += 1 },
-                sendReply: { text in
-                    mutatedReplySentText = text
-                    return true
-                }
-            )
-            plugin.handle(banners: [mutatedExpandedBanner])
-            check(plugin.isReplying == true, "Mutated banner for same notification must not reset isReplying")
-            check(plugin.replyDraft == "  LGTM!  ", "Mutated banner for same notification must preserve replyDraft")
-            check(mutatedHideCalls == 1, "Mutated banner for hidden app is hidden while replying")
-            plugin.hideSlackBanner = false
-
             plugin.submitReply()
-            check(mutatedReplySentText == "LGTM!", "submitReply trims and delivers reply text to latest banner.sendReply")
-            check(replySentText == nil, "submitReply uses updated banner reference after in-place expansion")
+            check(replySentText == "LGTM!", "submitReply trims and delivers reply text")
             check(plugin.isReplying == false, "submitReply resets isReplying to false")
             check(coordinator.isTextInputActive == false, "submitReply resets isTextInputActive to false")
             check(coordinator.persistentActivity == nil, "submitReply dismisses current active notification")
 
             // Failed submitReply preserves draft, keeps reply composer open, and does not dismiss notification
             var shouldFailReply = true
-            let failingReplyBanner = RawBanner(
-                texts: ["Slack", "Guus", "Focus on MWHR?"],
-                canReply: true,
-                sendReply: { _ in !shouldFailReply }
+            let failingReplyRecord = makeRecord(
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Guus",
+                body: "Focus on MWHR?",
+                canReply: true
             )
-            plugin.handle(banners: [failingReplyBanner])
+            plugin.handle(records: [failingReplyRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, sendReply: { _ in !shouldFailReply })
+            })
             plugin.beginReply()
             plugin.replyDraft = "Ja prima!"
             plugin.submitReply()
@@ -880,38 +1015,19 @@ struct IslandTestsRunner {
 
             // Dismissing mid-reply invokes cancelReply cleanup
             var dismissCancelCount = 0
-            let dismissMidReplyBanner = RawBanner(
-                texts: ["Slack", "Alex", "Ping"],
-                canReply: true,
-                cancelReply: { dismissCancelCount += 1 }
+            let dismissMidReplyRecord = makeRecord(
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Alex",
+                body: "Ping",
+                canReply: true
             )
-            plugin.handle(banners: [dismissMidReplyBanner])
+            plugin.handle(records: [dismissMidReplyRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, cancelReply: { dismissCancelCount += 1 })
+            })
             plugin.beginReply()
             plugin.dismissCurrent()
-            check(dismissCancelCount == 1, "dismissCurrent while replying invokes banner.cancelReply cleanup")
-
-            // Frame-0 WhatsApp banner with canReply=false upgrades to canReply=true when subsequent scan reports it
-            var upgradedSendText: String?
-            let initialWhatsAppBanner = RawBanner(
-                texts: ["\u{200E}WhatsApp, ~ Dyon, Boulderen , Yup", "~ Dyon", "Boulderen ", "Yup"],
-                canReply: false
-            )
-            plugin.handle(banners: [initialWhatsAppBanner])
-            let initialActivityID = coordinator.persistentActivity?.id
-            let upgradedWhatsAppBanner = RawBanner(
-                texts: ["\u{200E}WhatsApp, ~ Dyon, Boulderen , Yup", "~ Dyon", "Boulderen ", "Yup"],
-                canReply: true,
-                sendReply: { text in
-                    upgradedSendText = text
-                    return true
-                }
-            )
-            plugin.handle(banners: [upgradedWhatsAppBanner])
-            check(coordinator.persistentActivity?.id == initialActivityID, "Upgrading canReply updates active activity in place without duplicating")
-            plugin.beginReply()
-            plugin.replyDraft = "Omw!"
-            plugin.submitReply()
-            check(upgradedSendText == "Omw!", "Upgraded banner delivers reply after frame-0 canReply=false transitioned to true")
+            check(dismissCancelCount == 1, "dismissCurrent while replying invokes actions.cancelReply cleanup")
 
             // Test keepUntilDismissed history & swipe navigation
             check(plugin.keepUntilDismissed == false, "keepUntilDismissed defaults to false")
@@ -919,18 +1035,26 @@ struct IslandTestsRunner {
             check(UserDefaults.standard.bool(forKey: "island.notifications.keepUntilDismissed") == true, "keepUntilDismissed persists to UserDefaults")
 
             var firstBannerAlive = true
-            let olderBanner = RawBanner(
-                texts: ["Slack", "Lydia", "Nice, ik ga er morgen even doorheen."],
-                canReply: true,
-                isBannerAlive: { firstBannerAlive }
+            let olderRecord = makeRecord(
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Lydia",
+                body: "Nice, ik ga er morgen even doorheen.",
+                canReply: true
             )
-            let newerBanner = RawBanner(
-                texts: ["WhatsApp", "Sam", "Are we still on for 7?"],
-                canReply: true,
-                isBannerAlive: { true }
+            let newerRecord = makeRecord(
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "message",
+                title: "Sam",
+                body: "Are we still on for 7?",
+                canReply: true
             )
-            plugin.handle(banners: [olderBanner])
-            plugin.handle(banners: [newerBanner])
+            plugin.handle(records: [olderRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { firstBannerAlive })
+            })
+            plugin.handle(records: [newerRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true })
+            })
             check(plugin.history.count == 2, "keepUntilDismissed retains both incoming notifications in history")
             check(coordinator.keptNotificationCount == 2, "Coordinator reflects keptNotificationCount == 2")
             check(coordinator.notificationHistoryState == NotchNotificationHistoryState(totalCount: 2, selectedIndex: 0, isBrowsing: false, isReplying: false), "Coordinator notificationHistoryState reflects non-browsing kept count")
@@ -1010,57 +1134,35 @@ struct IslandTestsRunner {
             check(plugin.history.isEmpty, "clearAllHistory empties kept notifications")
             check(coordinator.keptNotificationCount == 0, "Coordinator badge count resets to 0")
 
-            // Kept history entry also upgrades canReply when subsequent scan exposes reply action
-            let frame0Slack = RawBanner(texts: ["Slack", "Dyon", "See you there"], canReply: false)
-            plugin.handle(banners: [frame0Slack])
-            check(plugin.history.first?.notification.canReply == false, "Initial history entry has canReply == false")
-            let frame1Slack = RawBanner(texts: ["Slack", "Dyon", "See you there"], canReply: true)
-            plugin.handle(banners: [frame1Slack])
-            check(plugin.history.count == 1 && plugin.history.first?.notification.canReply == true, "Subsequent scan upgrades kept history entry canReply to true")
-            if let entry = plugin.history.first {
-                check(plugin.canReply(to: entry.notification, entryID: entry.id) == true, "canReply returns true for upgraded history entry")
-            }
-            plugin.clearAllHistory()
-
             // Test thread grouping across consecutive DMs and group messages
             var waMsg1Sent: String?
             var waMsg2Sent: String?
-            let waDM1 = RawBanner(
-                texts: ["WhatsApp", "Alexandre", "Boulderen?"],
-                canReply: true,
-                isBannerAlive: { true },
-                sendReply: { text in waMsg1Sent = text; return true }
-            )
-            let slackGroup1 = RawBanner(
-                texts: ["Slack, bol, dev, Lydia: Checking PR", "bol", "dev", "Lydia: Checking PR"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
-            let waDM2 = RawBanner(
-                texts: ["WhatsApp", "Alexandre", "18:30?"],
-                canReply: true,
-                isBannerAlive: { true },
-                sendReply: { text in waMsg2Sent = text; return true }
-            )
-            let slackGroup2 = RawBanner(
-                texts: ["Slack, bol, dev, Bob: Looks good!", "bol", "dev", "Bob: Looks good!"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
+            let waDM1 = makeRecord(bundleID: "net.whatsapp.whatsapp", categoryIdentifier: "message", title: "Alexandre", body: "Boulderen?", canReply: true)
+            let slackGroup1 = makeRecord(bundleID: "com.tinyspeck.slackmacgap", threadIdentifier: "E1|msg|C1", title: "bol", subtitle: "dev", body: "Lydia: Checking PR", canReply: true)
+            let waDM2 = makeRecord(bundleID: "net.whatsapp.whatsapp", categoryIdentifier: "message", title: "Alexandre", body: "18:30?", canReply: true)
+            let slackGroup2 = makeRecord(bundleID: "com.tinyspeck.slackmacgap", threadIdentifier: "E1|msg|C1", title: "bol", subtitle: "dev", body: "Bob: Looks good!", canReply: true)
 
-            plugin.handle(banners: [waDM1])
-            plugin.handle(banners: [slackGroup1])
+            plugin.handle(records: [waDM1], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, sendReply: { text in waMsg1Sent = text; return true })
+            })
+            plugin.handle(records: [slackGroup1], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true })
+            })
             check(plugin.history.count == 2, "Two distinct conversations create 2 thread entries")
             check(plugin.history[0].notification.channel == "#dev", "Newest conversation is Slack #dev at index 0")
 
             // A second DM from Alexandre merges into the existing WhatsApp DM thread and moves it to top
-            plugin.handle(banners: [waDM2])
+            plugin.handle(records: [waDM2], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, sendReply: { text in waMsg2Sent = text; return true })
+            })
             check(plugin.history.count == 2, "Second WhatsApp DM from same sender merges into existing thread")
             check(plugin.history[0].notification.sender == "Alexandre", "Updated WhatsApp DM thread moves to index 0")
             check(plugin.history[0].messages.map(\.body) == ["Boulderen?", "18:30?"], "Merged DM thread preserves chronological message bodies")
 
             // A second message from a different sender in Slack #dev merges into the #dev thread
-            plugin.handle(banners: [slackGroup2])
+            plugin.handle(records: [slackGroup2], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true })
+            })
             check(plugin.history.count == 2, "Different sender in same Slack channel merges into #dev thread")
             check(plugin.history[0].messages.map { "\($0.sender): \($0.body)" } == [
                 "Lydia: Checking PR",
@@ -1071,13 +1173,10 @@ struct IslandTestsRunner {
             plugin.beginReply()
             plugin.replyDraft = "Omw!"
             var slackMsg3Sent: String?
-            let slackGroup3 = RawBanner(
-                texts: ["Slack, bol, dev, Lydia: Merging now", "bol", "dev", "Lydia: Merging now"],
-                canReply: true,
-                isBannerAlive: { true },
-                sendReply: { text in slackMsg3Sent = text; return true }
-            )
-            plugin.handle(banners: [slackGroup3])
+            let slackGroup3 = makeRecord(bundleID: "com.tinyspeck.slackmacgap", threadIdentifier: "E1|msg|C1", title: "bol", subtitle: "dev", body: "Lydia: Merging now", canReply: true)
+            plugin.handle(records: [slackGroup3], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, sendReply: { text in slackMsg3Sent = text; return true })
+            })
             check(plugin.isReplying == true, "Incoming message in active reply thread preserves isReplying")
             check(plugin.replyDraft == "Omw!", "Incoming message in active reply thread preserves replyDraft")
             check(plugin.history[0].messages.count == 3, "Third message appended to thread while replying")
@@ -1087,19 +1186,11 @@ struct IslandTestsRunner {
             check(waMsg1Sent == nil && waMsg2Sent == nil, "Other threads' banners were not invoked")
 
             // Cancel reply after preserveReply still allows hover exit to collapse posture
-            let slackGroup4 = RawBanner(
-                texts: ["Slack, bol, dev, Bob: Still checking?", "bol", "dev", "Bob: Still checking?"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
-            let slackGroup5 = RawBanner(
-                texts: ["Slack, bol, dev, Lydia: Yes, almost done", "bol", "dev", "Lydia: Yes, almost done"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
-            plugin.handle(banners: [slackGroup4])
+            let slackGroup4 = makeRecord(bundleID: "com.tinyspeck.slackmacgap", threadIdentifier: "E1|msg|C1", title: "bol", subtitle: "dev", body: "Bob: Still checking?", canReply: true)
+            let slackGroup5 = makeRecord(bundleID: "com.tinyspeck.slackmacgap", threadIdentifier: "E1|msg|C1", title: "bol", subtitle: "dev", body: "Lydia: Yes, almost done", canReply: true)
+            plugin.handle(records: [slackGroup4], actionsProvider: { _ in BannerActions(isBannerAlive: { true }) })
             plugin.beginReply()
-            plugin.handle(banners: [slackGroup5])
+            plugin.handle(records: [slackGroup5], actionsProvider: { _ in BannerActions(isBannerAlive: { true }) })
             plugin.cancelReply()
             coordinator.handleHoverExited()
             check(coordinator.posture == .compactWings, "After cancelReply, hover exit returns posture from expandedCard to compactWings")
@@ -1113,19 +1204,14 @@ struct IslandTestsRunner {
             check(plugin.history.isEmpty, "Re-enabling keepUntilDismissed after toast collapse does not resurrect cleared notifications")
 
             // Swiping down while an incoming call is active must not overwrite the call with history
-            let keptMsg = RawBanner(
-                texts: ["Slack", "Lydia", "Kept message"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
-            plugin.handle(banners: [keptMsg])
+            let keptMsg = makeRecord(bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "Lydia", body: "Kept message", canReply: true)
+            plugin.handle(records: [keptMsg], actionsProvider: { _ in BannerActions(isBannerAlive: { true }) })
             coordinator.handleNotchClicked()
             coordinator.handleExpandedSwipe(.up)
-            let incomingCallBanner = RawBanner(
-                texts: ["WhatsApp", "Sam", "Incoming voice call"],
-                buttons: [BannerButton(title: "Accept", press: { true }), BannerButton(title: "Decline", press: { true })]
-            )
-            plugin.handle(banners: [incomingCallBanner])
+            let incomingCallRecord = makeRecord(bundleID: "net.whatsapp.whatsapp", categoryIdentifier: "incoming-voice-call", title: "Sam", body: "Incoming voice call")
+            plugin.handle(records: [incomingCallRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true }, acceptCall: { true }, declineCall: { true })
+            })
             coordinator.handleExpandedSwipe(.down)
             check(plugin.isBrowsingHistory == false, "Swiping down during an incoming call does not open history")
             check(coordinator.persistentActivity?.priority == .critical, "Incoming call remains active after swipe down")
@@ -1153,12 +1239,8 @@ struct IslandTestsRunner {
             check(plugin.canReply(to: orphanNotification, entryID: "non-existent") == false, "canReply returns false when no live banner is tracked")
 
             // Stopping plugin mid-reply clears reply state and text input lock
-            let replyBeforeStop = RawBanner(
-                texts: ["Slack", "Lydia", "Stopping mid-reply"],
-                canReply: true,
-                isBannerAlive: { true }
-            )
-            plugin.handle(banners: [replyBeforeStop])
+            let replyBeforeStop = makeRecord(bundleID: "com.tinyspeck.slackmacgap", title: "bol", subtitle: "Lydia", body: "Stopping mid-reply", canReply: true)
+            plugin.handle(records: [replyBeforeStop], actionsProvider: { _ in BannerActions(isBannerAlive: { true }) })
             plugin.beginReply()
             plugin.replyDraft = "Draft"
             check(coordinator.isTextInputActive == true && plugin.isReplying == true, "Reply state active before stop()")
@@ -1282,15 +1364,25 @@ struct IslandTestsRunner {
             coordinator.handleHoverExited()
 
             // Verify swipe routing when both NowPlayingPlugin and NotificationBridgePlugin are active
-            let notifPlugin = NotificationBridgePlugin()
+            let unusedDBURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("island-unused-swipe-\(UUID().uuidString).db")
+            let notifPlugin = NotificationBridgePlugin(
+                dbMonitor: NotificationDatabaseMonitor(databaseURL: unusedDBURL),
+                fullDiskAccess: FullDiskAccessManager(databaseURL: unusedDBURL)
+            )
             notifPlugin.start(coordinator: coordinator)
             notifPlugin.keepUntilDismissed = true
-            let savedBanner = RawBanner(
-                texts: ["Slack", "Lydia", "Saved for later"],
-                canReply: true,
-                isBannerAlive: { true }
+            let savedRecord = DatabaseNotificationRecord(
+                recID: 999,
+                bundleID: "com.tinyspeck.slackmacgap",
+                title: "bol",
+                subtitle: "Lydia",
+                body: "Saved for later",
+                canReply: true
             )
-            notifPlugin.handle(banners: [savedBanner])
+            notifPlugin.handle(records: [savedRecord], actionsProvider: { _ in
+                BannerActions(isBannerAlive: { true })
+            })
             coordinator.handleNotchClicked()
             notifPlugin.handleExpandedSwipe(.up)
             plugin.simulateTrack()

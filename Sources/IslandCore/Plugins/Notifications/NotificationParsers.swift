@@ -1,8 +1,10 @@
+import AppKit
 import Foundation
 
 public protocol AppNotificationParser: Sendable {
     var appName: String { get }
-    func parse(_ banner: RawBanner) -> IslandNotification?
+    var bundleIdentifiers: Set<String> { get }
+    func parse(_ record: DatabaseNotificationRecord) -> IslandNotification?
 }
 
 enum BannerTextCleaner {
@@ -71,60 +73,10 @@ enum BannerTextCleaner {
         return false
     }
 
-    static func isTrayItem(_ banner: RawBanner) -> Bool {
-        if banner.texts.contains(where: { isRelativeTimeMarker($0) || isClockTimeMarker($0) || isTrayText($0) }) {
-            return true
-        }
-        if banner.buttons.contains(where: {
-            let t = $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return trayControlTexts.contains(t)
-        }) {
-            return true
-        }
-        return false
-    }
-
     static func isTimeMarker(_ text: String) -> Bool {
         let lowered = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if timeMarkers.contains(lowered) { return true }
         return isRelativeTimeMarker(lowered) || isClockTimeMarker(lowered)
-    }
-
-    /// Removes combined summary strings (Notification Center often exposes both the joined
-    /// description and each individual label), button titles, the app name and timestamps.
-    static func contentTexts(of banner: RawBanner, appName: String) -> [String] {
-        let buttonTitles = Set(banner.buttons.map { trim($0.title).lowercased() })
-        let candidates = banner.texts
-            .map { trim($0) }
-            .filter { !$0.isEmpty }
-            .filter { !buttonTitles.contains($0.lowercased()) }
-            .filter { !isTimeMarker($0) }
-            .filter { !isActionChrome($0) }
-            .filter { $0.caseInsensitiveCompare(appName) != .orderedSame }
-
-        let loweredApp = trim(appName).lowercased()
-        return candidates.filter { text in
-            guard text.lowercased().hasPrefix(loweredApp) else { return true }
-            let contained = candidates.filter { $0 != text && text.contains($0) }
-            return contained.count < 2
-        }
-    }
-
-    static func mentionsApp(_ banner: RawBanner, appName: String) -> Bool {
-        mentionsApp(texts: banner.texts, appName: appName)
-    }
-
-    static func mentionsApp(texts: [String], appName: String) -> Bool {
-        let lowered = trim(appName).lowercased()
-        return texts.contains { text in
-            let value = trim(text).lowercased()
-            if value == lowered || value.hasPrefix(lowered + ",") || value.hasPrefix(lowered + " ") || value.hasPrefix(lowered + ":") || value.hasPrefix(lowered + " -") || value.hasPrefix(lowered + " –") {
-                return true
-            }
-            let segments = value.components(separatedBy: CharacterSet(charactersIn: ",-–—:"))
-                .map { trim($0) }
-            return segments.contains(lowered)
-        }
     }
 }
 
@@ -132,11 +84,50 @@ enum BannerTextCleaner {
 public struct GenericNotificationParser: Sendable {
     public init() {}
 
-    public func parse(_ banner: RawBanner, appName: String) -> IslandNotification? {
-        let content = BannerTextCleaner.contentTexts(of: banner, appName: appName)
-        guard let first = content.first else { return nil }
-        let body = content.count > 1 ? content[content.count - 1] : ""
-        return IslandNotification(appName: appName, kind: .message, sender: first, channel: nil, body: body, canReply: banner.canReply)
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        let title = BannerTextCleaner.trim(record.title ?? "")
+        let subtitle = BannerTextCleaner.trim(record.subtitle ?? "")
+        let bodyText = BannerTextCleaner.trim(record.body ?? "")
+
+        let sender = !title.isEmpty ? title : subtitle
+        guard !sender.isEmpty else { return nil }
+
+        let body: String
+        if !bodyText.isEmpty {
+            body = bodyText
+        } else if !title.isEmpty && !subtitle.isEmpty {
+            body = subtitle
+        } else {
+            body = ""
+        }
+
+        let appName = Self.resolveAppName(forBundleID: record.bundleID)
+        return IslandNotification(
+            appName: appName,
+            bundleID: record.bundleID,
+            kind: .message,
+            sender: sender,
+            channel: nil,
+            body: body,
+            canReply: record.canReply
+        )
+    }
+
+    static func resolveAppName(forBundleID bundleID: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+           let bundle = Bundle(url: url) {
+            if let displayName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+               !BannerTextCleaner.trim(displayName).isEmpty {
+                return BannerTextCleaner.trim(displayName)
+            }
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+               !BannerTextCleaner.trim(name).isEmpty {
+                return BannerTextCleaner.trim(name)
+            }
+            let filename = url.deletingPathExtension().lastPathComponent
+            if !filename.isEmpty { return filename }
+        }
+        return bundleID.split(separator: ".").last.map(String.init) ?? bundleID
     }
 }
 
@@ -156,19 +147,15 @@ public struct NotificationParserSet: Sendable {
 
     public var knownAppNames: [String] { appParsers.map(\.appName) }
 
-    public func parse(_ banner: RawBanner) -> IslandNotification? {
-        for parser in appParsers {
-            if let notification = parser.parse(banner) { return notification }
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        let loweredBundleID = record.bundleID.lowercased()
+        for parser in appParsers where parser.bundleIdentifiers.contains(loweredBundleID) {
+            return parser.parse(record)
         }
         return nil
     }
 
-    /// First text of a banner is the app name on macOS; used by the generic fallback.
-    public func parseGeneric(_ banner: RawBanner) -> IslandNotification? {
-        guard let appName = banner.texts.first?
-            .split(separator: ",", maxSplits: 1).first
-            .map({ BannerTextCleaner.trim(String($0)) }),
-            !appName.isEmpty else { return nil }
-        return GenericNotificationParser().parse(banner, appName: appName)
+    public func parseGeneric(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        GenericNotificationParser().parse(record)
     }
 }

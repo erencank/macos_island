@@ -157,19 +157,49 @@ public final class MediaRemoteStreamService: ObservableObject {
         }
     }
 
+    private var isRefreshingNowPlaying: Bool = false
+
     public func refreshNowPlaying() async {
-        guard !isSimulatedTrackActive else { return }
+        guard !isSimulatedTrackActive, !isRefreshingNowPlaying else { return }
+        isRefreshingNowPlaying = true
+        defer { isRefreshingNowPlaying = false }
 
         let prevTitle = currentTrack?.title
         let prevArtwork = cachedArtworkImage
         let prevColor = cachedDominantColor
 
         let fetched = await Task.detached(priority: .utility) { () -> NowPlayingTrack? in
-            if let mrTrack = Self.queryViaMediaRemoteBridge(
+            if var mrTrack = Self.queryViaMediaRemoteBridge(
                 previousTitle: prevTitle,
                 previousArtwork: prevArtwork,
                 previousColor: prevColor
             ) {
+                if mrTrack.title != prevTitle && mrTrack.artworkImage == nil {
+                    for _ in 0..<3 {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        if let retried = Self.queryViaMediaRemoteBridge(
+                            previousTitle: nil,
+                            previousArtwork: nil,
+                            previousColor: mrTrack.dominantColor
+                        ) {
+                            mrTrack = retried
+                            if mrTrack.artworkImage != nil {
+                                break
+                            }
+                        }
+                    }
+                    if mrTrack.artworkImage == nil,
+                       let playerTrack = Self.queryViaRunningPlayers(
+                           previousTitle: nil,
+                           previousArtwork: nil,
+                           previousColor: mrTrack.dominantColor
+                       ),
+                       playerTrack.title.caseInsensitiveCompare(mrTrack.title) == .orderedSame,
+                       let playerArtwork = playerTrack.artworkImage {
+                        mrTrack.artworkImage = playerArtwork
+                        mrTrack.dominantColor = playerTrack.dominantColor
+                    }
+                }
                 return mrTrack
             }
             return Self.queryViaRunningPlayers(

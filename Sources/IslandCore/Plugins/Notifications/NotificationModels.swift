@@ -1,52 +1,96 @@
 import Foundation
 
-/// A button exposed by a system notification banner (e.g. "Accept", "Decline", "Reply").
-public struct BannerButton {
+/// Action metadata decoded from macOS Notification Center's `categories` table.
+public struct NotificationCategoryAction: Equatable, Sendable {
+    public let id: String
     public let title: String
-    public let press: () -> Bool
+    public let isTextInput: Bool
 
-    public init(title: String, press: @escaping () -> Bool) {
+    public init(id: String, title: String, isTextInput: Bool) {
+        self.id = id
         self.title = title
-        self.press = press
+        self.isTextInput = isTextInput
     }
 }
 
-/// Raw, app-agnostic snapshot of a Notification Center banner read through Accessibility.
-public struct RawBanner {
-    public let texts: [String]
-    public let buttons: [BannerButton]
+/// Structured notification record read from macOS Notification Center's SQLite database (`db2/db`).
+public struct DatabaseNotificationRecord: Equatable, Sendable {
+    public let recID: Int64
+    public let bundleID: String
+    public let deliveredDate: Date
+    public let identifier: String?
+    public let threadIdentifier: String?
+    public let categoryIdentifier: String?
+    public let title: String?
+    public let subtitle: String?
+    public let body: String?
     public let canReply: Bool
+    public let categoryActions: [NotificationCategoryAction]
+
+    public init(
+        recID: Int64,
+        bundleID: String,
+        deliveredDate: Date = Date(),
+        identifier: String? = nil,
+        threadIdentifier: String? = nil,
+        categoryIdentifier: String? = nil,
+        title: String? = nil,
+        subtitle: String? = nil,
+        body: String? = nil,
+        canReply: Bool = false,
+        categoryActions: [NotificationCategoryAction] = []
+    ) {
+        self.recID = recID
+        self.bundleID = bundleID
+        self.deliveredDate = deliveredDate
+        self.identifier = identifier
+        self.threadIdentifier = threadIdentifier
+        self.categoryIdentifier = categoryIdentifier
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.canReply = canReply
+        self.categoryActions = categoryActions
+    }
+
+    /// Non-empty trimmed text segments used to locate the matching live Notification Center banner via Accessibility.
+    public var matchingTexts: [String] {
+        [title, subtitle, body]
+            .compactMap { $0.map(BannerTextCleaner.trim) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+/// On-demand Accessibility actions bound to a notification's live system banner.
+public struct BannerActions {
     public let isBannerAlive: () -> Bool
     public let pressBanner: () -> Bool
     public let hideBanner: () -> Void
     public let beginReply: () -> Bool
     public let cancelReply: () -> Void
     public let sendReply: (String) -> Bool
+    public let acceptCall: () -> Bool
+    public let declineCall: () -> Bool
 
     public init(
-        texts: [String],
-        buttons: [BannerButton] = [],
-        canReply: Bool = false,
-        isBannerAlive: (() -> Bool)? = nil,
+        isBannerAlive: @escaping () -> Bool = { false },
         pressBanner: @escaping () -> Bool = { false },
         hideBanner: @escaping () -> Void = {},
         beginReply: @escaping () -> Bool = { false },
         cancelReply: @escaping () -> Void = {},
-        sendReply: @escaping (String) -> Bool = { _ in false }
+        sendReply: @escaping (String) -> Bool = { _ in false },
+        acceptCall: @escaping () -> Bool = { false },
+        declineCall: @escaping () -> Bool = { false }
     ) {
-        self.texts = texts
-        self.buttons = buttons
-        self.canReply = canReply
-        self.isBannerAlive = isBannerAlive ?? { canReply }
+        self.isBannerAlive = isBannerAlive
         self.pressBanner = pressBanner
         self.hideBanner = hideBanner
         self.beginReply = beginReply
         self.cancelReply = cancelReply
         self.sendReply = sendReply
+        self.acceptCall = acceptCall
+        self.declineCall = declineCall
     }
-
-    /// Stable identity used to tell a new banner from one that was already presented.
-    public var key: String { texts.joined(separator: "\u{1F}") }
 }
 
 public enum IslandNotificationKind: Equatable, Sendable {
@@ -58,25 +102,30 @@ public enum IslandNotificationKind: Equatable, Sendable {
 /// Parsed, display-ready notification.
 public struct IslandNotification: Equatable, Sendable {
     public let appName: String
+    public let bundleID: String?
     public let kind: IslandNotificationKind
     public let sender: String
     public let title: String?
     public let channel: String?
     public let body: String
-    public var canReply: Bool
+    public let canReply: Bool
     public let threadKey: String?
+    public let deepLinkURL: URL?
 
     public init(
         appName: String,
+        bundleID: String? = nil,
         kind: IslandNotificationKind,
         sender: String,
         title: String? = nil,
         channel: String? = nil,
         body: String,
         canReply: Bool = false,
-        threadKey: String? = nil
+        threadKey: String? = nil,
+        deepLinkURL: URL? = nil
     ) {
         self.appName = appName
+        self.bundleID = bundleID
         self.kind = kind
         self.sender = sender
         self.title = title
@@ -84,6 +133,7 @@ public struct IslandNotification: Equatable, Sendable {
         self.body = body
         self.canReply = canReply
         self.threadKey = threadKey
+        self.deepLinkURL = deepLinkURL
     }
 
     public static func messageThreadKey(appName: String, sender: String, channel: String?) -> String? {

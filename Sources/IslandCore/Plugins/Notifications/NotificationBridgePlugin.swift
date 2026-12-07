@@ -74,6 +74,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             }
         }
     }
+    @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCalibratingWidth: Bool = false
     @Published public var isReplying: Bool = false {
         didSet { syncCoordinatorHistoryState() }
@@ -86,7 +87,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             if !keepUntilDismissed {
                 clearKeptHistory()
             } else if let active, active.notification.kind != .incomingCall, !isCalibratingWidth {
-                _ = recordInHistory(active.notification, messages: active.messages, banner: active.banner, entryID: active.payloadID)
+                _ = recordInHistory(active.notification, messages: active.messages, actions: active.actions, entryID: active.payloadID)
             }
             syncCoordinatorHistoryState()
         }
@@ -117,27 +118,54 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     private static let duplicateWindow: TimeInterval = 3.0
     private static let maxHistoryCount = 50
     private static let ignoredAppNames: Set<String> = ["airdrop", "island"]
+    private static let ignoredBundleIDs: Set<String> = [
+        "com.apple.airdrop",
+        "com.apple.sharingd",
+        "com.island.app",
+        "com.apple.notificationcenterui"
+    ]
 
     private struct ActiveNotification {
         let payloadID: String
         let notification: IslandNotification
         let messages: [NotificationThreadMessage]
-        let banner: RawBanner?
+        let actions: BannerActions?
     }
 
     private let scanner = NotificationBannerScanner()
+    private let dbMonitor: NotificationDatabaseMonitor
+    private let fullDiskAccess: FullDiskAccessManager
     private let parsers = NotificationParserSet()
+    private let openURLHandler: (URL) -> Bool
     private weak var coordinator: NotchStateCoordinator?
-    private var presentedKeys = Set<String>()
+    private var seenRecordIDs = Set<Int64>()
     private var recentSignatures: [String: Date] = [:]
     private var active: ActiveNotification?
-    private var bannersByEntryID: [String: RawBanner] = [:]
+    private var actionsByEntryID: [String: BannerActions] = [:]
     private var dismissTask: Task<Void, Never>?
     private var widthCalibrationDismissTask: Task<Void, Never>?
+    private var callLivenessTask: Task<Void, Never>?
     private var hoverCancellable: AnyCancellable?
     private var postureCancellable: AnyCancellable?
+    private var fdaCancellable: AnyCancellable?
 
-    public init() {
+    public convenience init() {
+        self.init(
+            dbMonitor: NotificationDatabaseMonitor(),
+            fullDiskAccess: FullDiskAccessManager.shared,
+            openURLHandler: { NSWorkspace.shared.open($0) }
+        )
+    }
+
+    public init(
+        dbMonitor: NotificationDatabaseMonitor,
+        fullDiskAccess: FullDiskAccessManager,
+        openURLHandler: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) {
+        self.dbMonitor = dbMonitor
+        self.fullDiskAccess = fullDiskAccess
+        self.openURLHandler = openURLHandler
+
         let defaults = UserDefaults.standard
         isEnabled = defaults.object(forKey: "island.plugin.com.island.plugin.notifications.enabled") as? Bool ?? true
         slackEnabled = defaults.object(forKey: Self.slackKey) as? Bool ?? true
@@ -153,9 +181,10 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         messageDuration = max(1.0, min(15.0, savedDuration))
         maxWingWidth = defaults.object(forKey: Self.maxWingWidthKey) as? Double ?? 185.0
         keepUntilDismissed = defaults.object(forKey: Self.keepUntilDismissedKey) as? Bool ?? false
+        hasFullDiskAccess = fullDiskAccess.isGranted
 
-        scanner.onBannersChanged = { [weak self] banners in
-            self?.handle(banners: banners)
+        dbMonitor.onRecordsReceived = { [weak self] records in
+            self?.handle(records: records)
         }
         syncScannerParking()
     }
@@ -188,6 +217,19 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
                 guard let self, self.isBrowsingHistory, newPosture != .expandedCard else { return }
                 self.closeHistory()
             }
+        fdaCancellable?.cancel()
+        fdaCancellable = fullDiskAccess.$isGranted
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] granted in
+                guard let self else { return }
+                self.hasFullDiskAccess = granted
+                if granted {
+                    self.dbMonitor.start()
+                } else {
+                    self.dbMonitor.stop()
+                }
+            }
         coordinator.notificationHistoryActions = NotchNotificationHistoryActions(
             open: { [weak self] in self?.openHistory(at: 0) },
             close: { [weak self] in self?.closeHistory() },
@@ -204,19 +246,26 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         }
         syncCoordinatorHistoryState()
         scanner.start()
+        if fullDiskAccess.isGranted {
+            dbMonitor.start()
+        }
     }
 
     public func stop() {
+        dbMonitor.stop()
         scanner.stop()
         dismissTask?.cancel()
+        callLivenessTask?.cancel()
+        callLivenessTask = nil
         hoverCancellable?.cancel()
         postureCancellable?.cancel()
+        fdaCancellable?.cancel()
         coordinator?.notificationHistoryActions = nil
         coordinator?.unregisterExpandedSwipeHandler(for: id)
         coordinator?.unregisterHoverExitHandler(for: id)
-        presentedKeys = []
+        seenRecordIDs = []
         recentSignatures = [:]
-        bannersByEntryID = [:]
+        actionsByEntryID = [:]
         history = []
         selectedHistoryIndex = 0
         isBrowsingHistory = false
@@ -237,60 +286,86 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         }
     }
 
-    // MARK: - Banner handling
+    /// Writes recent notification database records and category metadata to a temp file and reveals it in Finder.
+    public func revealDatabaseDump() {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("island-notification-db-dump.txt")
+        do {
+            try dbMonitor.dumpRecentRecords().write(to: url, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch {
+            IslandLogger.system.error("Notification DB dump failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
-    func handle(banners: [RawBanner]) {
-        let currentKeys = Set(banners.map(\.key))
-        presentedKeys.formIntersection(currentKeys)
+    // MARK: - Record handling
+
+    func handle(
+        records: [DatabaseNotificationRecord],
+        actionsProvider: ((DatabaseNotificationRecord) -> BannerActions)? = nil
+    ) {
+        guard !records.isEmpty else { return }
+        let resolveActions = actionsProvider ?? { [scanner] record in
+            let appName = self.parsers.parse(record)?.appName
+                ?? GenericNotificationParser.resolveAppName(forBundleID: record.bundleID)
+            return scanner.actions(appName: appName, matchingTexts: record.matchingTexts)
+        }
 
         var anyHiddenBanner = false
         var anyVisibleBanner = false
 
-        for banner in banners {
-            let parsed = notification(for: banner)
-            if let parsed, shouldHideBanner(for: parsed.appName) {
+        for record in records {
+            guard !seenRecordIDs.contains(record.recID) else { continue }
+            seenRecordIDs.insert(record.recID)
+
+            guard let notification = notification(for: record) else { continue }
+
+            let actions = resolveActions(record)
+            if shouldHideBanner(for: notification.appName) {
                 anyHiddenBanner = true
-            } else if !BannerTextCleaner.isTrayItem(banner) {
+                actions.hideBanner()
+            } else {
                 anyVisibleBanner = true
             }
 
-            if presentedKeys.contains(banner.key) {
-                if let notification = parsed, notification.canReply {
-                    upgradeReplyCapabilityIfNeeded(for: notification, banner: banner)
-                }
-                continue
-            }
-            presentedKeys.insert(banner.key)
-            guard let notification = parsed else { continue }
             if isReplying,
                let currentNotification = displayedNotification,
                let currentEntryID = displayedEntryID,
                signature(for: currentNotification) == signature(for: notification) {
-                if shouldHideBanner(for: notification.appName) { banner.hideBanner() }
                 if !isBrowsingHistory, let active {
                     self.active = ActiveNotification(
                         payloadID: active.payloadID,
                         notification: active.notification,
                         messages: active.messages,
-                        banner: banner
+                        actions: actions
                     )
                 }
                 if keepUntilDismissed {
-                    bannersByEntryID[currentEntryID] = banner
+                    actionsByEntryID[currentEntryID] = actions
                 }
                 continue
             }
+
             guard !isRecentDuplicate(notification) else { continue }
-            if shouldHideBanner(for: notification.appName) { banner.hideBanner() }
-            present(notification, banner: banner, payloadID: "\(banner.key)-\(UUID().uuidString)")
+            let payloadID = "db-\(record.recID)-\(UUID().uuidString)"
+            present(notification, actions: actions, payloadID: payloadID)
         }
 
-        scanner.allowOnscreenForCurrentBanner = anyVisibleBanner && !anyHiddenBanner
-
-        if let active, active.notification.kind == .incomingCall,
-           let banner = active.banner, !currentKeys.contains(banner.key) {
-            dismissCurrent()
+        if anyHiddenBanner || anyVisibleBanner {
+            scanner.allowOnscreenForCurrentBanner = anyVisibleBanner && !anyHiddenBanner
         }
+    }
+
+    private func notification(for record: DatabaseNotificationRecord) -> IslandNotification? {
+        if let parsed = parsers.parse(record) {
+            return isAppEnabled(parsed.appName) ? parsed : nil
+        }
+        guard otherAppsEnabled,
+              !Self.ignoredBundleIDs.contains(record.bundleID.lowercased()),
+              let generic = parsers.parseGeneric(record),
+              !Self.ignoredAppNames.contains(generic.appName.lowercased()) else {
+            return nil
+        }
+        return generic
     }
 
     private func signature(for notification: IslandNotification) -> String {
@@ -298,8 +373,6 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             .joined(separator: "\u{1F}")
     }
 
-    /// A tray card re-exposed by hovering carries the same content as the banner shown earlier, so it
-    /// must neither be presented again nor dismissed (dismissing it would remove it from the tray).
     private func isRecentDuplicate(_ notification: IslandNotification) -> Bool {
         guard notification.kind != .incomingCall else { return false }
         let now = Date()
@@ -307,21 +380,6 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         let key = signature(for: notification)
         defer { recentSignatures[key] = now }
         return recentSignatures[key] != nil
-    }
-
-    private func notification(for banner: RawBanner) -> IslandNotification? {
-        if BannerTextCleaner.isTrayItem(banner) {
-            return nil
-        }
-        if let parsed = parsers.parse(banner) {
-            return isAppEnabled(parsed.appName) ? parsed : nil
-        }
-        guard otherAppsEnabled,
-              let generic = parsers.parseGeneric(banner),
-              !Self.ignoredAppNames.contains(generic.appName.lowercased()) else {
-            return nil
-        }
-        return generic
     }
 
     private func shouldHideBanner(for appName: String) -> Bool {
@@ -348,7 +406,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     private func present(
         _ notification: IslandNotification,
-        banner: RawBanner?,
+        actions: BannerActions?,
         payloadID: String,
         forcedRightWingWidth: CGFloat? = nil
     ) {
@@ -356,6 +414,9 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         if active?.notification.kind == .incomingCall, notification.kind != .incomingCall { return }
 
         dismissTask?.cancel()
+        callLivenessTask?.cancel()
+        callLivenessTask = nil
+
         let preserveReply = isReplying
             && notification.threadKey != nil
             && displayedNotification?.threadKey == notification.threadKey
@@ -363,7 +424,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         let resolvedEntryID: String
         let resolvedMessages: [NotificationThreadMessage]
         if keepUntilDismissed && !isCalibratingWidth && notification.kind != .incomingCall {
-            let entry = recordInHistory(notification, banner: banner, entryID: payloadID)
+            let entry = recordInHistory(notification, actions: actions, entryID: payloadID)
             resolvedEntryID = entry.id
             resolvedMessages = entry.messages
         } else if !isCalibratingWidth,
@@ -392,7 +453,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
                 payloadID: resolvedEntryID,
                 notification: notification,
                 messages: resolvedMessages,
-                banner: banner
+                actions: actions
             )
         } else {
             active = nil
@@ -407,48 +468,25 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         )
 
         let isCall = notification.kind == .incomingCall
-        if !isCall && !preserveReply && !isBrowsingHistory {
+        if isCall {
+            scheduleCallLivenessMonitor(actions: actions)
+        } else if !preserveReply && !isBrowsingHistory {
             scheduleDismiss(after: messageDuration)
         }
     }
 
-    private func upgradeReplyCapabilityIfNeeded(for notification: IslandNotification, banner: RawBanner) {
-        let targetSignature = signature(for: notification)
-
-        if let current = active,
-           signature(for: current.notification) == targetSignature,
-           !current.notification.canReply {
-            var updated = current.notification
-            updated.canReply = true
-            active = ActiveNotification(
-                payloadID: current.payloadID,
-                notification: updated,
-                messages: current.messages,
-                banner: banner
-            )
-            if keepUntilDismissed {
-                bannersByEntryID[current.payloadID] = banner
-            }
-            if !isBrowsingHistory {
-                publishActivity(for: updated, entryID: current.payloadID, messages: current.messages, isHistory: false)
-            }
-        }
-
-        if let index = history.firstIndex(where: {
-            signature(for: $0.notification) == targetSignature && !$0.notification.canReply
-        }) {
-            let entry = history[index]
-            var updated = entry.notification
-            updated.canReply = true
-            history[index] = NotificationHistoryEntry(
-                id: entry.id,
-                notification: updated,
-                messages: entry.messages,
-                receivedAt: entry.receivedAt
-            )
-            bannersByEntryID[entry.id] = banner
-            if isBrowsingHistory, selectedHistoryIndex == index {
-                publishActivity(for: updated, entryID: entry.id, messages: entry.messages, isHistory: true)
+    private func scheduleCallLivenessMonitor(actions: BannerActions?) {
+        guard let actions else { return }
+        callLivenessTask = Task { @MainActor [weak self] in
+            // Allow Notification Center a moment to render the call banner before polling liveness.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            while !Task.isCancelled {
+                guard let self, self.active?.notification.kind == .incomingCall else { return }
+                if !actions.isBannerAlive() {
+                    self.dismissCurrent()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
@@ -547,7 +585,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
             channel: "#acme-team-25",
             body: "Width limit: \(widthVal) px"
         )
-        present(sample, banner: nil, payloadID: "width-calibration-\(widthVal)", forcedRightWingWidth: CGFloat(maxWingWidth))
+        present(sample, actions: nil, payloadID: "width-calibration-\(widthVal)", forcedRightWingWidth: CGFloat(maxWingWidth))
     }
 
     private func scheduleDismiss(after delay: TimeInterval) {
@@ -566,7 +604,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     private func recordInHistory(
         _ notification: IslandNotification,
         messages: [NotificationThreadMessage]? = nil,
-        banner: RawBanner?,
+        actions: BannerActions?,
         entryID: String
     ) -> NotificationHistoryEntry {
         let entry: NotificationHistoryEntry
@@ -580,13 +618,13 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         }
 
         history.insert(entry, at: 0)
-        if let banner {
-            bannersByEntryID[entry.id] = banner
+        if let actions {
+            actionsByEntryID[entry.id] = actions
         }
         if history.count > Self.maxHistoryCount {
             let evicted = history.dropFirst(Self.maxHistoryCount)
             for item in evicted {
-                bannersByEntryID.removeValue(forKey: item.id)
+                actionsByEntryID.removeValue(forKey: item.id)
             }
             history = Array(history.prefix(Self.maxHistoryCount))
         }
@@ -597,7 +635,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     private func clearKeptHistory() {
         history.removeAll()
-        bannersByEntryID.removeAll()
+        actionsByEntryID.removeAll()
         selectedHistoryIndex = 0
         if isBrowsingHistory {
             closeHistory()
@@ -673,7 +711,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     public func clearAllHistory() {
         history.removeAll()
-        bannersByEntryID.removeAll()
+        actionsByEntryID.removeAll()
         selectedHistoryIndex = 0
         syncCoordinatorHistoryState()
         if isBrowsingHistory || active != nil {
@@ -732,11 +770,11 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     public func canReply(to notification: IslandNotification, entryID: String?) -> Bool {
         guard notification.canReply else { return false }
-        if let entryID, let banner = bannersByEntryID[entryID] {
-            return banner.isBannerAlive()
+        if let entryID, let actions = actionsByEntryID[entryID] {
+            return actions.isBannerAlive()
         }
-        if !isBrowsingHistory, let banner = active?.banner {
-            return banner.isBannerAlive()
+        if !isBrowsingHistory, let actions = active?.actions {
+            return actions.isBannerAlive()
         }
         return false
     }
@@ -755,18 +793,18 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         return active?.notification
     }
 
-    private var displayedBanner: RawBanner? {
+    private var displayedActions: BannerActions? {
         if isBrowsingHistory, history.indices.contains(selectedHistoryIndex) {
-            return bannersByEntryID[history[selectedHistoryIndex].id]
+            return actionsByEntryID[history[selectedHistoryIndex].id]
         }
-        return active?.banner
+        return active?.actions
     }
 
     // MARK: - Actions
 
     public func beginReply() {
         dismissTask?.cancel()
-        _ = displayedBanner?.beginReply()
+        _ = displayedActions?.beginReply()
         isReplying = true
         replyDraft = ""
         coordinator?.isTextInputActive = true
@@ -777,7 +815,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         replyDraft = ""
         isSendingReply = false
         coordinator?.isTextInputActive = false
-        displayedBanner?.cancelReply()
+        displayedActions?.cancelReply()
         if !isBrowsingHistory, let active, active.notification.kind != .incomingCall {
             scheduleDismiss(after: messageDuration)
         }
@@ -792,7 +830,7 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         if let app = NSApp as NSApplication? {
             app.keyWindow?.resignKey()
         }
-        let success = displayedBanner?.sendReply(trimmed) ?? true
+        let success = displayedActions?.sendReply(trimmed) ?? true
         IslandLogger.system.info("submitReply result: \(success, privacy: .public)")
 
         isSendingReply = false
@@ -808,35 +846,42 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
 
     public func openCurrent() {
         guard let notification = displayedNotification else { return }
-        let opened = displayedBanner?.pressBanner() ?? false
+        if let url = notification.deepLinkURL, openURLHandler(url) {
+            dismissCurrent()
+            return
+        }
+
+        let opened = displayedActions?.pressBanner() ?? false
         if !opened {
             IslandLogger.system.info("pressBanner failed or unavailable; falling back to app activation")
-            activateApp(named: notification.appName)
+            activateApp(bundleID: notification.bundleID, named: notification.appName)
         }
         dismissCurrent()
     }
 
     public func acceptCurrent() {
         guard let active else { return }
-        if !pressButton(matching: ["accept", "answer"], in: active) {
-            activateApp(named: active.notification.appName)
+        if active.actions?.acceptCall() != true {
+            activateApp(bundleID: active.notification.bundleID, named: active.notification.appName)
         }
         dismissCurrent()
     }
 
     public func declineCurrent() {
         guard let active else { return }
-        _ = pressButton(matching: ["decline", "reject"], in: active)
+        _ = active.actions?.declineCall()
         dismissCurrent()
     }
 
     private func collapseToast() {
         dismissTask?.cancel()
         widthCalibrationDismissTask?.cancel()
+        callLivenessTask?.cancel()
+        callLivenessTask = nil
         isCalibratingWidth = false
         resetReplyState()
         if let oldID = active?.payloadID, !history.contains(where: { $0.id == oldID }) {
-            bannersByEntryID.removeValue(forKey: oldID)
+            actionsByEntryID.removeValue(forKey: oldID)
         }
         active = nil
         if !isBrowsingHistory {
@@ -847,15 +892,17 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     public func dismissCurrent() {
         dismissTask?.cancel()
         widthCalibrationDismissTask?.cancel()
+        callLivenessTask?.cancel()
+        callLivenessTask = nil
         isCalibratingWidth = false
         if isReplying {
-            displayedBanner?.cancelReply()
+            displayedActions?.cancelReply()
         }
         resetReplyState()
 
         if let removedID = displayedEntryID {
             history.removeAll { $0.id == removedID }
-            bannersByEntryID.removeValue(forKey: removedID)
+            actionsByEntryID.removeValue(forKey: removedID)
             syncCoordinatorHistoryState()
         }
 
@@ -873,16 +920,19 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
         coordinator?.clearPersistentActivity(pluginID: id, forceCollapseHover: true)
     }
 
-    private func pressButton(matching keywords: [String], in active: ActiveNotification) -> Bool {
-        guard let button = active.banner?.buttons.first(where: { button in
-            keywords.contains { button.title.lowercased().contains($0) }
-        }) else {
-            return false
+    private func activateApp(bundleID: String?, named name: String) {
+        if let bundleID {
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame
+            }), running.activate() {
+                return
+            }
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+                return
+            }
         }
-        return button.press()
-    }
 
-    private func activateApp(named name: String) {
         let target = BannerTextCleaner.trim(name)
         let running = NSWorkspace.shared.runningApplications.first {
             guard let localized = $0.localizedName else { return false }
@@ -898,45 +948,49 @@ public final class NotificationBridgePlugin: ObservableObject, NotchPlugin {
     public func simulateSlackMessage() {
         let notification = IslandNotification(
             appName: "Slack",
+            bundleID: "com.tinyspeck.slackmacgap",
             kind: .message,
             sender: "Alex Rivera",
             channel: "#acme-team-25",
             body: "Hey team, the latest update is ready for review. Can someone check the staging deployment before 4 PM?"
         )
-        present(notification, banner: nil, payloadID: "simulated-slack-\(UUID().uuidString)")
+        present(notification, actions: nil, payloadID: "simulated-slack-\(UUID().uuidString)")
     }
 
     public func simulateOutlookEmail() {
         let notification = IslandNotification(
             appName: "Microsoft Outlook",
+            bundleID: "com.microsoft.outlook",
             kind: .email,
             sender: "Sarah Connor",
             title: "Project roadmap review",
             channel: nil,
             body: "Attached is the latest roadmap update for this quarter. Let me know if you have any questions before Friday's sync."
         )
-        present(notification, banner: nil, payloadID: "simulated-outlook-\(UUID().uuidString)")
+        present(notification, actions: nil, payloadID: "simulated-outlook-\(UUID().uuidString)")
     }
 
     public func simulateTeamsMessage() {
         let notification = IslandNotification(
             appName: "Microsoft Teams",
+            bundleID: "com.microsoft.teams2",
             kind: .message,
             sender: "Bob Niroomand",
             channel: "Project Sync",
             body: "Can we align on the API schema before standup?"
         )
-        present(notification, banner: nil, payloadID: "simulated-teams-\(UUID().uuidString)")
+        present(notification, actions: nil, payloadID: "simulated-teams-\(UUID().uuidString)")
     }
 
     public func simulateWhatsAppMessage() {
         let notification = IslandNotification(
             appName: "WhatsApp",
+            bundleID: "net.whatsapp.whatsapp",
             kind: .message,
             sender: "Sam Carter",
             channel: "Weekend Plans",
             body: "Are we still meeting for dinner at 7 PM tonight? Let me know if I should book a table."
         )
-        present(notification, banner: nil, payloadID: "simulated-whatsapp-\(UUID().uuidString)")
+        present(notification, actions: nil, payloadID: "simulated-whatsapp-\(UUID().uuidString)")
     }
 }
