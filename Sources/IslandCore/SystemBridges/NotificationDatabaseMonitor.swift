@@ -106,6 +106,11 @@ public final class NotificationDatabaseMonitor {
                 if let iden = req["iden"] as? String { lines.append("  req.iden: \(iden)") }
                 if let thre = req["thre"] as? String { lines.append("  req.thre: \(thre)") }
                 if let categoryID { lines.append("  req.cate: \(categoryID)") }
+                if let unct = req["unct"] as? String { lines.append("  req.unct: \(unct)") }
+                if let unccData = req["uncc"] as? Data,
+                   let senderHandle = Self.decodeCommunicationSenderPhoneHandle(from: unccData) {
+                    lines.append("  uncc.senderHandle: \(senderHandle)")
+                }
                 if let titl = req["titl"] as? String { lines.append("  req.titl: \(titl)") }
                 if let subt = req["subt"] as? String { lines.append("  req.subt: \(subt)") }
                 if let body = req["body"] as? String { lines.append("  req.body: \(body)") }
@@ -241,6 +246,9 @@ public final class NotificationDatabaseMonitor {
                 }
             }
 
+            let contentType = req["unct"] as? String
+            let senderHandle = (req["uncc"] as? Data).flatMap(Self.decodeCommunicationSenderPhoneHandle(from:))
+
             let record = DatabaseNotificationRecord(
                 recID: recID,
                 uuid: key,
@@ -249,6 +257,8 @@ public final class NotificationDatabaseMonitor {
                 identifier: req["iden"] as? String,
                 threadIdentifier: req["thre"] as? String,
                 categoryIdentifier: categoryID,
+                contentType: contentType,
+                senderHandle: senderHandle,
                 title: req["titl"] as? String,
                 subtitle: req["subt"] as? String,
                 body: req["body"] as? String,
@@ -259,6 +269,39 @@ public final class NotificationDatabaseMonitor {
         }
 
         return results
+    }
+
+    static func decodeCommunicationSenderPhoneHandle(from unccData: Data) -> String? {
+        guard let rootPlist = try? PropertyListSerialization.propertyList(from: unccData, options: [], format: nil) as? [String: Any],
+              let objects = rootPlist["$objects"] as? [Any],
+              let top = rootPlist["$top"] as? [String: Any],
+              let rootIndex = uidIndex(from: top["root"]),
+              objects.indices.contains(rootIndex),
+              let contextDict = objects[rootIndex] as? [String: Any],
+              let senderIndex = uidIndex(from: contextDict["sender"]),
+              objects.indices.contains(senderIndex),
+              let senderDict = objects[senderIndex] as? [String: Any],
+              (senderDict["handleType"] as? Int) == 2,
+              let handleIndex = uidIndex(from: senderDict["handle"]),
+              objects.indices.contains(handleIndex),
+              let rawHandle = objects[handleIndex] as? String else {
+            return nil
+        }
+
+        let trimmed = rawHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func uidIndex(from value: Any?) -> Int? {
+        guard let value else { return nil }
+        if let intVal = value as? Int {
+            return intVal
+        }
+        let desc = String(describing: value)
+        guard let marker = desc.range(of: "value = ") else { return nil }
+        let suffix = desc[marker.upperBound...]
+        let digits = suffix.prefix { $0.isNumber }
+        return digits.isEmpty ? nil : Int(digits)
     }
 
     private func loadCategories(from db: OpaquePointer) -> [CategoryKey: [NotificationCategoryAction]] {

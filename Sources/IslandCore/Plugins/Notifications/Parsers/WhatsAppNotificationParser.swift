@@ -57,7 +57,24 @@ public struct WhatsAppNotificationParser: AppNotificationParser {
             channel: channel,
             body: body,
             canReply: record.canReply,
-            threadKey: threadKey
+            threadKey: threadKey,
+            deepLinkURL: Self.directMessageDeepLinkURL(for: record, channel: channel)
         )
+    }
+
+    static func directMessageDeepLinkURL(for record: DatabaseNotificationRecord, channel: String?) -> URL? {
+        guard channel == nil else { return nil }
+        if let contentType = record.contentType, contentType != "UNNotificationContentTypeMessagingDirect" {
+            return nil
+        }
+        guard let handle = record.senderHandle else { return nil }
+        let digits = handle.filter(\.isNumber)
+        guard digits.count >= 6 else { return nil }
+
+        var components = URLComponents()
+        components.scheme = "whatsapp"
+        components.host = "send"
+        components.queryItems = [URLQueryItem(name: "phone", value: digits)]
+        return components.url
     }
 }

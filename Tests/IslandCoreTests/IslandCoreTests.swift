@@ -555,11 +555,27 @@ struct IslandTestsRunner {
                 recID: 13,
                 bundleID: "net.whatsapp.whatsapp",
                 categoryIdentifier: "message",
+                contentType: "UNNotificationContentTypeMessagingDirect",
+                senderHandle: "+31 6 1234-5678",
                 title: "Sam Carter",
                 body: "Hey are you around?",
                 canReply: true
             ))
             check(whatsAppDirect?.sender == "Sam Carter" && whatsAppDirect?.channel == nil && whatsAppDirect?.body == "Hey are you around?", "WhatsApp DM parsed cleanly")
+            check(whatsAppDirect?.deepLinkURL == URL(string: "whatsapp://send?phone=31612345678"), "WhatsApp DM builds whatsapp://send?phone=... deepLinkURL")
+
+            let whatsAppGroupWithHandle = parsers.parse(DatabaseNotificationRecord(
+                recID: 1301,
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "message",
+                contentType: "UNNotificationContentTypeMessagingGroup",
+                senderHandle: "+31612345678",
+                title: "Sam Carter",
+                subtitle: "Weekend Plans",
+                body: "On my way",
+                canReply: true
+            ))
+            check(whatsAppGroupWithHandle?.deepLinkURL == nil, "WhatsApp group chat does not build a 1-on-1 phone deep link")
 
             let whatsAppCall = parsers.parse(DatabaseNotificationRecord(
                 recID: 14,
@@ -726,8 +742,14 @@ struct IslandTestsRunner {
                     "subt": "Project Sync",
                     "body": "Align before standup?"
                 ])
+                let unccData = try! NSKeyedArchiver.archivedData(
+                    withRootObject: TestCommunicationContext(senderHandle: "+31634387215", handleType: 2),
+                    requiringSecureCoding: false
+                )
                 insertRecord(recID: 4, appID: 3, bundleID: "net.whatsapp.whatsapp", req: [
                     "cate": "message-react-only",
+                    "unct": "UNNotificationContentTypeMessagingDirect",
+                    "uncc": unccData,
                     "titl": "Alex",
                     "body": "Reacted 👍"
                 ])
@@ -744,6 +766,8 @@ struct IslandTestsRunner {
                     check(fetched[0].recID == 2 && fetched[0].canReply == true, "Slack record resolves canReply=true from categories")
                     check(fetched[1].recID == 3 && fetched[1].canReply == true, "Teams record resolves canReply=true from categories")
                     check(fetched[2].recID == 4 && fetched[2].canReply == false, "WhatsApp message-react-only resolves canReply=false")
+                    check(fetched[2].contentType == "UNNotificationContentTypeMessagingDirect", "WhatsApp record decodes req.unct")
+                    check(fetched[2].senderHandle == "+31634387215", "WhatsApp record decodes sender phone handle from req.uncc")
                     check(fetched[3].recID == 5 && fetched[3].canReply == false, "Outlook record resolves canReply=false")
                 }
 
@@ -924,6 +948,27 @@ struct IslandTestsRunner {
             )
             check(pressBannerCalls == 0, "openCurrent skips AX pressBanner when deepLinkURL succeeds")
             check(coordinator.persistentActivity == nil, "openCurrent dismisses current notification")
+
+            let deepLinkWhatsApp = DatabaseNotificationRecord(
+                recID: nextRecID,
+                bundleID: "net.whatsapp.whatsapp",
+                categoryIdentifier: "message",
+                contentType: "UNNotificationContentTypeMessagingDirect",
+                senderHandle: "+31634387215",
+                title: "Aylin",
+                body: "Hi!",
+                canReply: true
+            )
+            nextRecID += 1
+            plugin.handle(records: [deepLinkWhatsApp], actionsProvider: { _ in
+                BannerActions(pressBanner: { pressBannerCalls += 1; return false })
+            })
+            plugin.openCurrent()
+            check(
+                openedURLs.last == URL(string: "whatsapp://send?phone=31634387215"),
+                "openCurrent opens WhatsApp DM deepLinkURL directly"
+            )
+            check(pressBannerCalls == 0, "openCurrent skips AX pressBanner for WhatsApp DM deepLinkURL")
 
             let emailNotif = IslandNotification(appName: "Microsoft Outlook", kind: .email, sender: "Sarah Connor", title: "Q4 planning", channel: nil, body: "See attached")
             let computedWidth = NotificationBridgePlugin.messageWingWidth(for: emailNotif, maxAllowedWidth: 185)
@@ -1583,5 +1628,38 @@ struct IslandTestsRunner {
         if failed > 0 {
             Foundation.exit(1)
         }
+    }
+}
+
+@objc(IslandTestCommunicationContact)
+private final class TestCommunicationContact: NSObject, NSCoding {
+    let handle: String
+    let handleType: Int
+
+    init(handle: String, handleType: Int) {
+        self.handle = handle
+        self.handleType = handleType
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func encode(with coder: NSCoder) {
+        coder.encode(handle, forKey: "handle")
+        coder.encode(handleType, forKey: "handleType")
+    }
+}
+
+@objc(IslandTestCommunicationContext)
+private final class TestCommunicationContext: NSObject, NSCoding {
+    let sender: TestCommunicationContact
+
+    init(senderHandle: String, handleType: Int) {
+        self.sender = TestCommunicationContact(handle: senderHandle, handleType: handleType)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func encode(with coder: NSCoder) {
+        coder.encode(sender, forKey: "sender")
     }
 }

@@ -22,6 +22,8 @@ public struct DatabaseNotificationRecord: Equatable, Sendable {
     public let identifier: String?
     public let threadIdentifier: String?
     public let categoryIdentifier: String?
+    public let contentType: String?
+    public let senderHandle: String?
     public let title: String?
     public let subtitle: String?
     public let body: String?
@@ -36,6 +38,8 @@ public struct DatabaseNotificationRecord: Equatable, Sendable {
         identifier: String? = nil,
         threadIdentifier: String? = nil,
         categoryIdentifier: String? = nil,
+        contentType: String? = nil,
+        senderHandle: String? = nil,
         title: String? = nil,
         subtitle: String? = nil,
         body: String? = nil,
@@ -49,6 +53,8 @@ public struct DatabaseNotificationRecord: Equatable, Sendable {
         self.identifier = identifier
         self.threadIdentifier = threadIdentifier
         self.categoryIdentifier = categoryIdentifier
+        self.contentType = contentType
+        self.senderHandle = senderHandle
         self.title = title
         self.subtitle = subtitle
         self.body = body
