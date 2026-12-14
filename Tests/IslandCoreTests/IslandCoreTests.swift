@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 import IOBluetooth
@@ -1622,6 +1623,184 @@ struct IslandTestsRunner {
             check(clearCount == 1, "Clicking 'Clear' triggers clearAll action")
             check(closeCount == 1, "Clicking close button triggers close action")
             print("  [PASS] testTopEarHistoryButtonHitTestingAndClicks")
+        }
+
+        // 12. Performance Optimization Tests: NowPlaying Sync Gating, Live Elapsed, DB Stat Skip, Geometry Timer
+        await MainActor.run {
+            let refDate = Date(timeIntervalSince1970: 1_700_000_000)
+            let playingTrack = NowPlayingTrack(
+                title: "Track A",
+                artist: "Artist A",
+                duration: 100,
+                elapsedTime: 20,
+                elapsedReferenceDate: refDate,
+                playbackRate: 1.0,
+                isPlaying: true
+            )
+            check(abs(playingTrack.liveElapsedTime(at: refDate.addingTimeInterval(15)) - 35.0) < 0.001, "liveElapsedTime advances when playing")
+            check(abs(playingTrack.liveElapsedTime(at: refDate.addingTimeInterval(200)) - 100.0) < 0.001, "liveElapsedTime clamps to track duration")
+
+            let pausedTrack = NowPlayingTrack(
+                title: "Track A",
+                artist: "Artist A",
+                duration: 100,
+                elapsedTime: 20,
+                elapsedReferenceDate: refDate,
+                playbackRate: 0.0,
+                isPlaying: false
+            )
+            check(abs(pausedTrack.liveElapsedTime(at: refDate.addingTimeInterval(15)) - 20.0) < 0.001, "liveElapsedTime stays static when paused")
+
+            let coordinator = NotchStateCoordinator()
+            let plugin = NowPlayingPlugin()
+            plugin.showWhenPaused = true
+            plugin.showTrackInfoOnChange = false
+            plugin.start(coordinator: coordinator)
+
+            var activityPublications = 0
+            var observedIdentitiesDuringPublish: [String?] = []
+            let cancellable = coordinator.$persistentActivity
+                .dropFirst()
+                .sink { _ in
+                    activityPublications += 1
+                    observedIdentitiesDuringPublish.append(plugin.mediaService.currentTrack?.trackIdentity)
+                }
+
+            let t1 = NowPlayingTrack(title: "Song 1", artist: "Artist 1", duration: 200, elapsedTime: 10, isPlaying: true)
+            plugin.mediaService.setSimulatedTrack(t1)
+            check(activityPublications == 1, "Initial track publishes persistent activity once")
+            check(observedIdentitiesDuringPublish.last ?? nil == t1.trackIdentity, "mediaService.currentTrack is already updated when persistentActivity publishes")
+
+            let t1ElapsedOnly = NowPlayingTrack(title: "Song 1", artist: "Artist 1", duration: 200, elapsedTime: 45, isPlaying: true)
+            plugin.mediaService.setSimulatedTrack(t1ElapsedOnly)
+            check(activityPublications == 1, "Elapsed-only update does not republish persistent activity")
+
+            let t1Paused = NowPlayingTrack(title: "Song 1", artist: "Artist 1", duration: 200, elapsedTime: 45, isPlaying: false)
+            plugin.mediaService.setSimulatedTrack(t1Paused)
+            check(activityPublications == 2, "Play/pause change republishes persistent activity")
+
+            let t2 = NowPlayingTrack(title: "Song 2", artist: "Artist 2", duration: 180, elapsedTime: 0, isPlaying: true)
+            plugin.mediaService.setSimulatedTrack(t2)
+            check(activityPublications == 3, "Track identity change republishes persistent activity")
+            check(observedIdentitiesDuringPublish.last ?? nil == t2.trackIdentity, "mediaService.currentTrack already equals Song 2 when persistentActivity publishes")
+
+            let artworkImg = NSImage(size: NSSize(width: 16, height: 16))
+            let t2WithArtwork = NowPlayingTrack(
+                title: "Song 2",
+                artist: "Artist 2",
+                duration: 180,
+                elapsedTime: 0,
+                isPlaying: true,
+                artworkImage: artworkImg
+            )
+            plugin.mediaService.setSimulatedTrack(t2WithArtwork)
+            check(activityPublications == 4, "Artwork arrival for same track republishes persistent activity")
+
+            let t2SameArtwork = NowPlayingTrack(
+                title: "Song 2",
+                artist: "Artist 2",
+                duration: 180,
+                elapsedTime: 5,
+                isPlaying: true,
+                artworkImage: artworkImg
+            )
+            plugin.mediaService.setSimulatedTrack(t2SameArtwork)
+            check(activityPublications == 4, "Elapsed-only update with unchanged artwork does not republish")
+
+            cancellable.cancel()
+            plugin.stop()
+            print("  [PASS] testNowPlayingCoordinatorSyncGatingAndLiveElapsed")
+        }
+
+        do {
+            let tempDBURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("island-test-stat-skip-\(UUID().uuidString).db")
+            defer {
+                try? FileManager.default.removeItem(at: tempDBURL)
+                try? FileManager.default.removeItem(atPath: tempDBURL.path + "-wal")
+                try? FileManager.default.removeItem(atPath: tempDBURL.path + "-shm")
+            }
+
+            var db: OpaquePointer?
+            check(sqlite3_open(tempDBURL.path, &db) == SQLITE_OK && db != nil, "Created temp DB for stat skip test")
+            if let db {
+                defer { sqlite3_close(db) }
+                let schemaSQL = """
+                    CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);
+                    CREATE TABLE categories (app_id INTEGER PRIMARY KEY, categories BLOB);
+                    CREATE TABLE record (
+                        rec_id INTEGER PRIMARY KEY,
+                        app_id INTEGER,
+                        uuid BLOB,
+                        data BLOB,
+                        delivered_date REAL
+                    );
+                    INSERT INTO app (app_id, identifier) VALUES (1, 'com.tinyspeck.slackmacgap');
+                    """
+                check(sqlite3_exec(db, schemaSQL, nil, nil, nil) == SQLITE_OK, "Stat skip schema created")
+
+                func insertRow(recID: Int64, body: String) {
+                    let plist: [String: Any] = [
+                        "app": "com.tinyspeck.slackmacgap",
+                        "req": ["titl": "Slack", "body": body]
+                    ]
+                    let data = try! PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+                    var uuidBytes = UUID().uuid
+                    let uuidData = Data(bytes: &uuidBytes, count: MemoryLayout.size(ofValue: uuidBytes))
+                    var stmt: OpaquePointer?
+                    sqlite3_prepare_v2(db, "INSERT INTO record (rec_id, app_id, uuid, delivered_date, data) VALUES (?, 1, ?, ?, ?);", -1, &stmt, nil)
+                    sqlite3_bind_int64(stmt, 1, recID)
+                    _ = uuidData.withUnsafeBytes { bytes in
+                        sqlite3_bind_blob(stmt, 2, bytes.baseAddress, Int32(uuidData.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_bind_double(stmt, 3, Date().timeIntervalSinceReferenceDate)
+                    _ = data.withUnsafeBytes { bytes in
+                        sqlite3_bind_blob(stmt, 4, bytes.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                    }
+                    sqlite3_step(stmt)
+                    sqlite3_finalize(stmt)
+                }
+
+                insertRow(recID: 1, body: "Initial")
+                let monitor = NotificationDatabaseMonitor(databaseURL: tempDBURL)
+                monitor.start()
+                defer { monitor.stop() }
+
+                let countAfterStart = monitor.openConnectionCountForTesting
+                monitor.pollIfFilesChangedForTesting()
+                check(monitor.openConnectionCountForTesting == countAfterStart, "Unchanged DB files skip opening SQLite")
+
+                insertRow(recID: 2, body: "New message")
+                monitor.pollIfFilesChangedForTesting()
+                check(monitor.openConnectionCountForTesting == countAfterStart + 1, "Modified DB file triggers single SQLite read")
+            }
+            print("  [PASS] testNotificationDatabaseMonitorStatSkip")
+        }
+
+        await MainActor.run {
+            let modeKey = "island.displaySelectionMode"
+            let previousMode = UserDefaults.standard.object(forKey: modeKey)
+            defer {
+                if let previousMode {
+                    UserDefaults.standard.set(previousMode, forKey: modeKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: modeKey)
+                }
+            }
+
+            let monitor = ScreenGeometryMonitor()
+            monitor.selectionMode = .automaticNotch
+            check(!monitor.isCursorMonitorTimerActive, "Cursor monitor timer inactive in automaticNotch mode")
+
+            monitor.selectionMode = .specificDisplay
+            check(!monitor.isCursorMonitorTimerActive, "Cursor monitor timer inactive in specificDisplay mode")
+
+            monitor.selectionMode = .followCursor
+            check(monitor.isCursorMonitorTimerActive, "Cursor monitor timer active in followCursor mode")
+
+            monitor.selectionMode = .automaticNotch
+            check(!monitor.isCursorMonitorTimerActive, "Cursor monitor timer stops when leaving followCursor mode")
+            print("  [PASS] testScreenGeometryMonitorCursorTimerLifecycle")
         }
 
         print("==> Test Results: \(passed) checks passed, \(failed) failed.")

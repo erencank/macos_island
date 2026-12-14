@@ -151,6 +151,7 @@ public final class ScreenGeometryMonitor: ObservableObject {
     @Published public var selectionMode: DisplaySelectionMode {
         didSet {
             UserDefaults.standard.set(selectionMode.rawValue, forKey: "island.displaySelectionMode")
+            updateCursorMonitorTimer()
             refreshGeometry()
         }
     }
@@ -167,6 +168,7 @@ public final class ScreenGeometryMonitor: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var cursorMonitorTimer: Timer?
+    internal var isCursorMonitorTimerActive: Bool { cursorMonitorTimer != nil }
 
     public init() {
         let savedModeRaw = UserDefaults.standard.string(forKey: "island.displaySelectionMode") ?? DisplaySelectionMode.automaticNotch.rawValue
@@ -198,11 +200,21 @@ public final class ScreenGeometryMonitor: ObservableObject {
             }
             .store(in: &cancellables)
 
-        cursorMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.selectionMode == .followCursor else { return }
-                self.refreshGeometry()
+        updateCursorMonitorTimer()
+    }
+
+    private func updateCursorMonitorTimer() {
+        if selectionMode == .followCursor {
+            guard cursorMonitorTimer == nil else { return }
+            cursorMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.selectionMode == .followCursor else { return }
+                    self.refreshGeometry()
+                }
             }
+        } else {
+            cursorMonitorTimer?.invalidate()
+            cursorMonitorTimer = nil
         }
     }
 

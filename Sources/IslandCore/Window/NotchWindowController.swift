@@ -120,6 +120,7 @@ public final class NotchWindowController {
                 if panel.ignoresMouseEvents == shouldCaptureClicks {
                     panel.ignoresMouseEvents = !shouldCaptureClicks
                 }
+                self.updateFallbackHoverTimer()
             }
             .store(in: &cancellables)
 
@@ -182,10 +183,22 @@ public final class NotchWindowController {
             return event
         }
 
-        hoverPollTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.evaluateCursorLocation(eventType: nil)
+        updateFallbackHoverTimer()
+    }
+
+    private func updateFallbackHoverTimer() {
+        let needsFallback = isCursorInsideNotch || isFileDragNearNotch || coordinator.posture == .expandedCard
+        if needsFallback {
+            if hoverPollTimer == nil {
+                hoverPollTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.evaluateCursorLocation(eventType: nil)
+                    }
+                }
             }
+        } else {
+            hoverPollTimer?.invalidate()
+            hoverPollTimer = nil
         }
     }
 
@@ -263,22 +276,25 @@ public final class NotchWindowController {
                 panel.ignoresMouseEvents = !shouldCaptureClicks
             }
         }
+        updateFallbackHoverTimer()
         onFileDragHoverChanged?(active)
     }
 
     private func evaluateFileDragProximity(mouseScreenPoint: CGPoint, geo: NotchGeometry) {
         let isLeftButtonDown = (NSEvent.pressedMouseButtons & 1) != 0
-        let dragPboard = NSPasteboard(name: .drag)
-        let currentChangeCount = dragPboard.changeCount
-
         guard isLeftButtonDown else {
-            lastCompletedDragChangeCount = currentChangeCount
-            isLiveDragSessionActive = false
+            if isLiveDragSessionActive {
+                lastCompletedDragChangeCount = NSPasteboard(name: .drag).changeCount
+                isLiveDragSessionActive = false
+            }
             if isFileDragNearNotch {
                 setFileDragNearNotch(false)
             }
             return
         }
+
+        let dragPboard = NSPasteboard(name: .drag)
+        let currentChangeCount = dragPboard.changeCount
 
         if !isLiveDragSessionActive {
             if currentChangeCount != lastCompletedDragChangeCount {
@@ -348,6 +364,7 @@ public final class NotchWindowController {
         // collapse immediately so their click goes straight to the underlying window.
         if isExpandedOpen, eventType == .leftMouseDown, !globalNotchRect.contains(mouseScreenPoint) {
             isCursorInsideNotch = false
+            updateFallbackHoverTimer()
             if coordinator.isTextInputActive {
                 coordinator.isTextInputActive = false
             }
@@ -358,6 +375,7 @@ public final class NotchWindowController {
         let inside = hitZone.contains(mouseScreenPoint)
         if inside != isCursorInsideNotch {
             isCursorInsideNotch = inside
+            updateFallbackHoverTimer()
             if inside {
                 coordinator.handleHoverEntered()
             } else {

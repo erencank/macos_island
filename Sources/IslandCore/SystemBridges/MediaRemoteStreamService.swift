@@ -16,12 +16,65 @@ public enum MediaPlaybackCommand: Int32 {
 
 @MainActor
 public final class MediaRemoteStreamService: ObservableObject {
-    @Published public private(set) var currentTrack: NowPlayingTrack?
-    @Published public private(set) var latestTrackChange: TrackChangeEvent?
+    @Published public private(set) var currentTrack: NowPlayingTrack? {
+        didSet {
+            currentTrackDidChange.send(currentTrack)
+        }
+    }
+    @Published public private(set) var latestTrackChange: TrackChangeEvent? {
+        didSet {
+            if let latestTrackChange {
+                latestTrackChangeDidEmit.send(latestTrackChange)
+            }
+        }
+    }
     @Published public private(set) var latestNavigationPulse: TrackNavigationPulse?
 
-    private var pollTimer: Timer?
-    private var progressTickTimer: Timer?
+    internal let currentTrackDidChange = PassthroughSubject<NowPlayingTrack?, Never>()
+    internal let latestTrackChangeDidEmit = PassthroughSubject<TrackChangeEvent, Never>()
+
+    private final class StreamProcessHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var stdinPipe: Pipe?
+        private var stdoutPipe: Pipe?
+
+        func set(process: Process, stdinPipe: Pipe, stdoutPipe: Pipe) {
+            lock.lock()
+            self.process = process
+            self.stdinPipe = stdinPipe
+            self.stdoutPipe = stdoutPipe
+            lock.unlock()
+        }
+
+        func terminate() {
+            lock.lock()
+            let proc = process
+            let inPipe = stdinPipe
+            let outPipe = stdoutPipe
+            process = nil
+            stdinPipe = nil
+            stdoutPipe = nil
+            lock.unlock()
+
+            outPipe?.fileHandleForReading.readabilityHandler = nil
+            try? outPipe?.fileHandleForReading.close()
+            try? inPipe?.fileHandleForWriting.close()
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+        }
+    }
+
+    private let streamHandle = StreamProcessHandle()
+    private let streamParseQueue = DispatchQueue(label: "com.island.mr-stream-parse", qos: .utility)
+    private var streamRestartTask: Task<Void, Never>?
+    private var artworkFallbackTask: Task<Void, Never>?
+    private var artworkFallbackTimeoutTask: Task<Void, Never>?
+    private var artworkFallbackIdentity: String?
+    private var pendingTrackAwaitingArtwork: NowPlayingTrack?
+    private var isStreamingActive: Bool = false
+    private var streamRestartBackoffSeconds: Double = 2.0
     private var cachedTrackIdentifier: String = ""
     private var cachedArtworkImage: NSImage?
     private var cachedDominantColor: Color = Color(red: 0.85, green: 0.35, blue: 0.48)
@@ -33,32 +86,32 @@ public final class MediaRemoteStreamService: ObservableObject {
 
     public init() {}
 
+    deinit {
+        streamHandle.terminate()
+    }
+
     public func start() {
         stop()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.refreshNowPlaying()
-            }
-        }
-
-        progressTickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, var track = self.currentTrack, track.isPlaying else { return }
-                track.elapsedTime = min(track.duration, track.elapsedTime + 0.5)
-                self.currentTrack = track
-            }
-        }
-
-        Task {
-            await refreshNowPlaying()
-        }
+        isStreamingActive = true
+        streamRestartBackoffSeconds = 2.0
+        startMediaRemoteStreamHelper()
     }
 
     public func stop() {
-        pollTimer?.invalidate()
-        pollTimer = nil
-        progressTickTimer?.invalidate()
-        progressTickTimer = nil
+        isStreamingActive = false
+        streamRestartTask?.cancel()
+        streamRestartTask = nil
+        cancelArtworkFallback()
+        streamHandle.terminate()
+    }
+
+    private func cancelArtworkFallback() {
+        artworkFallbackTask?.cancel()
+        artworkFallbackTask = nil
+        artworkFallbackTimeoutTask?.cancel()
+        artworkFallbackTimeoutTask = nil
+        artworkFallbackIdentity = nil
+        pendingTrackAwaitingArtwork = nil
     }
 
     public func setSimulatedTrack(_ track: NowPlayingTrack?, direction: TrackChangeDirection? = nil) {
@@ -92,21 +145,37 @@ public final class MediaRemoteStreamService: ObservableObject {
         }
 
         if isSimulatedTrackActive, var track = currentTrack {
+            let now = Date()
+            let currentElapsed = track.liveElapsedTime(at: now)
             switch command {
             case .play:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying = true
+                track.playbackRate = 1.0
             case .pause:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying = false
+                track.playbackRate = 0.0
             case .togglePlayPause:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying.toggle()
+                track.playbackRate = track.isPlaying ? 1.0 : 0.0
             case .nextTrack:
                 track.elapsedTime = 0
+                track.elapsedReferenceDate = now
             case .previousTrack:
                 track.elapsedTime = 0
+                track.elapsedReferenceDate = now
             case .toggleShuffle:
                 track.isShuffled.toggle()
             case .stop:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying = false
+                track.playbackRate = 0.0
             }
             currentTrack = track
             return
@@ -114,13 +183,24 @@ public final class MediaRemoteStreamService: ObservableObject {
 
         // Optimistically update UI state immediately so the Play/Pause icon flips on click without lag
         if var track = currentTrack {
+            let now = Date()
+            let currentElapsed = track.liveElapsedTime(at: now)
             switch command {
             case .togglePlayPause:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying.toggle()
+                track.playbackRate = track.isPlaying ? 1.0 : 0.0
             case .play:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying = true
+                track.playbackRate = 1.0
             case .pause:
+                track.elapsedTime = currentElapsed
+                track.elapsedReferenceDate = now
                 track.isPlaying = false
+                track.playbackRate = 0.0
             case .toggleShuffle:
                 track.isShuffled.toggle()
             default:
@@ -131,11 +211,12 @@ public final class MediaRemoteStreamService: ObservableObject {
 
         let appName = currentTrack?.appName ?? ""
         Task.detached { [weak self] in
-            if !Self.sendMediaRemoteCommandViaPerlBridge(command) {
+            let mrHandled = Self.sendMediaRemoteCommandViaPerlBridge(command)
+            if !mrHandled {
                 Self.sendFallbackCommand(command, targetApp: appName)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await self?.refreshNowPlaying()
             }
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            await self?.refreshNowPlaying()
         }
     }
 
@@ -143,6 +224,7 @@ public final class MediaRemoteStreamService: ObservableObject {
         lastUserCommandTimestamp = Date()
         if var track = currentTrack {
             track.elapsedTime = max(0, min(seconds, track.duration))
+            track.elapsedReferenceDate = Date()
             currentTrack = track
         }
 
@@ -151,10 +233,235 @@ public final class MediaRemoteStreamService: ObservableObject {
         Task.detached { [weak self] in
             if !Self.seekViaMediaRemotePerlBridge(seconds) {
                 Self.seekViaAppleScript(seconds, targetApp: appName)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                await self?.refreshNowPlaying()
             }
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            await self?.refreshNowPlaying()
         }
+    }
+
+    private func startMediaRemoteStreamHelper() {
+        guard isStreamingActive, let dylibPath = Self.helperDylibPath() else {
+            return
+        }
+
+        let perlScript = """
+        use DynaLoader;
+        my $lib = DynaLoader::dl_load_file($ARGV[0], 0x01) or exit(1);
+        my $sym = DynaLoader::dl_find_symbol($lib, "island_mr_stream_now_playing_json") or exit(1);
+        DynaLoader::dl_install_xsub("main::stream_mr", $sym);
+        stream_mr();
+        """
+
+        let proc = Process()
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        proc.arguments = ["-e", perlScript, dylibPath]
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        var lineBuffer = Data()
+        let parseQueue = streamParseQueue
+
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            parseQueue.async { [weak self] in
+                lineBuffer.append(chunk)
+                while let newlineRange = lineBuffer.firstRange(of: Data([0x0A])) {
+                    let lineData = lineBuffer.subdata(in: lineBuffer.startIndex..<newlineRange.lowerBound)
+                    lineBuffer.removeSubrange(lineBuffer.startIndex...newlineRange.lowerBound)
+                    guard !lineData.isEmpty else { continue }
+                    let parsed = Self.parseMediaRemoteJSONData(
+                        lineData,
+                        previousTitle: nil,
+                        previousArtwork: nil,
+                        previousColor: Color(red: 0.85, green: 0.35, blue: 0.48)
+                    )
+                    Task { @MainActor [weak self] in
+                        self?.applyStreamUpdate(track: parsed.track, artworkUnchanged: parsed.artworkUnchanged)
+                    }
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            try? inPipe.fileHandleForWriting.close()
+            Task { @MainActor [weak self] in
+                self?.handleStreamProcessTerminated()
+            }
+        }
+
+        do {
+            try proc.run()
+            streamHandle.set(process: proc, stdinPipe: inPipe, stdoutPipe: outPipe)
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? outPipe.fileHandleForReading.close()
+            try? inPipe.fileHandleForWriting.close()
+            handleStreamProcessTerminated()
+        }
+    }
+
+    private func handleStreamProcessTerminated() {
+        guard isStreamingActive else { return }
+        let delay = streamRestartBackoffSeconds
+        streamRestartBackoffSeconds = min(30.0, streamRestartBackoffSeconds * 2.0)
+        streamRestartTask?.cancel()
+        streamRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isStreamingActive else { return }
+            self.startMediaRemoteStreamHelper()
+        }
+    }
+
+    private func applyStreamUpdate(track incoming: NowPlayingTrack?, artworkUnchanged: Bool) {
+        streamRestartBackoffSeconds = 2.0
+        guard !isSimulatedTrackActive else { return }
+
+        guard var fetched = incoming else {
+            cancelArtworkFallback()
+            if currentTrack != nil {
+                currentTrack = nil
+            }
+            cachedTrackIdentifier = ""
+            cachedArtworkImage = nil
+            return
+        }
+
+        if (artworkUnchanged || fetched.artworkImage == nil),
+           fetched.title == cachedTrackIdentifier,
+           let cachedArtwork = cachedArtworkImage {
+            fetched.artworkImage = cachedArtwork
+            fetched.dominantColor = cachedDominantColor
+        } else if fetched.artworkImage != nil {
+            cachedTrackIdentifier = fetched.title
+            cachedArtworkImage = fetched.artworkImage
+            cachedDominantColor = fetched.dominantColor
+        }
+
+        if fetched.artworkImage != nil {
+            cancelArtworkFallback()
+            applyFetchedTrack(fetched)
+            return
+        }
+
+        // Brand-new track arrived without artwork: resolve via running player (e.g. Spotify)
+        // before publishing `currentTrack` so the expanded card transitions directly with cover art.
+        let isNewTrack = (fetched.trackIdentity != currentTrack?.trackIdentity)
+        if isNewTrack {
+            if artworkFallbackIdentity == fetched.trackIdentity, artworkFallbackTask != nil {
+                pendingTrackAwaitingArtwork = fetched
+                return
+            }
+            resolveMissingArtworkBeforePublishing(fetched)
+            return
+        }
+
+        applyFetchedTrack(fetched)
+    }
+
+    private func resolveMissingArtworkBeforePublishing(_ track: NowPlayingTrack) {
+        cancelArtworkFallback()
+        let targetIdentity = track.trackIdentity
+        artworkFallbackIdentity = targetIdentity
+        pendingTrackAwaitingArtwork = track
+
+        // Ensure UI still updates within 250ms so the track slide animation fires in sync with the pulse.
+        artworkFallbackTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isSimulatedTrackActive,
+                  self.artworkFallbackIdentity == targetIdentity,
+                  let pending = self.pendingTrackAwaitingArtwork else {
+                return
+            }
+            self.pendingTrackAwaitingArtwork = nil
+            self.applyFetchedTrack(pending)
+        }
+
+        let fallbackColor = track.dominantColor
+        artworkFallbackTask = Task { @MainActor [weak self] in
+            let playerTrack = await Task.detached(priority: .utility) {
+                Self.queryViaRunningPlayers(
+                    previousTitle: nil,
+                    previousArtwork: nil,
+                    previousColor: fallbackColor
+                )
+            }.value
+
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isSimulatedTrackActive,
+                  self.artworkFallbackIdentity == targetIdentity else {
+                return
+            }
+
+            self.artworkFallbackTimeoutTask?.cancel()
+            self.artworkFallbackTimeoutTask = nil
+
+            var resolved = self.pendingTrackAwaitingArtwork ?? self.currentTrack ?? track
+            self.pendingTrackAwaitingArtwork = nil
+            self.artworkFallbackTask = nil
+            self.artworkFallbackIdentity = nil
+
+            guard resolved.trackIdentity == targetIdentity else { return }
+
+            if resolved.artworkImage == nil,
+               let playerTrack,
+               playerTrack.title.caseInsensitiveCompare(resolved.title) == .orderedSame,
+               let playerArtwork = playerTrack.artworkImage {
+                resolved.artworkImage = playerArtwork
+                resolved.dominantColor = playerTrack.dominantColor
+                self.cachedTrackIdentifier = resolved.title
+                self.cachedArtworkImage = playerArtwork
+                self.cachedDominantColor = playerTrack.dominantColor
+            }
+
+            self.applyFetchedTrack(resolved)
+        }
+    }
+
+    private func applyFetchedTrack(_ incoming: NowPlayingTrack) {
+        var fetched = incoming
+        // If the user just clicked Play/Pause within the last 0.8s, keep their optimistic play/pause state
+        // while mediaremoted catches up.
+        if Date().timeIntervalSince(lastUserCommandTimestamp) < 0.8,
+           let existing = currentTrack,
+           existing.title == fetched.title {
+            fetched.isPlaying = existing.isPlaying
+            fetched.playbackRate = existing.isPlaying ? max(0.01, fetched.playbackRate) : 0.0
+        }
+
+        let isNewTrack = (currentTrack != nil && fetched.trackIdentity != currentTrack?.trackIdentity)
+
+        if fetched.title != cachedTrackIdentifier || cachedArtworkImage == nil {
+            cachedTrackIdentifier = fetched.title
+            cachedArtworkImage = fetched.artworkImage
+            cachedDominantColor = fetched.dominantColor
+        }
+        if isNewTrack {
+            let direction: TrackChangeDirection
+            if lastNavCommand == .previousTrack && Date().timeIntervalSince(lastNavCommandTimestamp) < 3.0 {
+                direction = .backward
+            } else {
+                direction = .forward
+            }
+            self.latestTrackChange = TrackChangeEvent(
+                title: fetched.title,
+                artist: fetched.artist,
+                direction: direction
+            )
+        }
+
+        self.currentTrack = fetched
     }
 
     private var isRefreshingNowPlaying: Bool = false
@@ -209,37 +516,8 @@ public final class MediaRemoteStreamService: ObservableObject {
             )
         }.value
 
-        if var fetched {
-            // If the user just clicked Play/Pause within the last 0.8s, keep their optimistic play/pause state
-            // while mediaremoted catches up.
-            if Date().timeIntervalSince(lastUserCommandTimestamp) < 0.8,
-               let existing = currentTrack,
-               existing.title == fetched.title {
-                fetched.isPlaying = existing.isPlaying
-            }
-
-            let isNewTrack = (currentTrack != nil && fetched.trackIdentity != currentTrack?.trackIdentity)
-
-            if fetched.title != cachedTrackIdentifier || cachedArtworkImage == nil {
-                cachedTrackIdentifier = fetched.title
-                cachedArtworkImage = fetched.artworkImage
-                cachedDominantColor = fetched.dominantColor
-            }
-            if isNewTrack {
-                let direction: TrackChangeDirection
-                if lastNavCommand == .previousTrack && Date().timeIntervalSince(lastNavCommandTimestamp) < 3.0 {
-                    direction = .backward
-                } else {
-                    direction = .forward
-                }
-                self.latestTrackChange = TrackChangeEvent(
-                    title: fetched.title,
-                    artist: fetched.artist,
-                    direction: direction
-                )
-            }
-
-            self.currentTrack = fetched
+        if let fetched {
+            applyFetchedTrack(fetched)
         } else if currentTrack != nil && !isSimulatedTrackActive {
             self.currentTrack = nil
         }
@@ -267,6 +545,63 @@ public final class MediaRemoteStreamService: ObservableObject {
             return localBuildPath
         }
         return nil
+    }
+
+    private nonisolated static func parseMediaRemoteJSONData(
+        _ data: Data,
+        previousTitle: String?,
+        previousArtwork: NSImage?,
+        previousColor: Color
+    ) -> (track: NowPlayingTrack?, artworkUnchanged: Bool) {
+        guard !data.isEmpty,
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let title = dict["title"] as? String,
+              !title.isEmpty else {
+            return (nil, false)
+        }
+
+        let artist = (dict["artist"] as? String) ?? "Unknown Artist"
+        let album = (dict["album"] as? String) ?? ""
+        let duration = (dict["duration"] as? Double) ?? 200.0
+        let elapsed = (dict["elapsedTime"] as? Double) ?? 0.0
+        let isPlaying = (dict["isPlaying"] as? Bool) ?? false
+        let playbackRate = (dict["playbackRate"] as? Double) ?? (isPlaying ? 1.0 : 0.0)
+        let refDate: Date
+        if let ts = dict["timestamp"] as? Double, ts > 0 {
+            refDate = Date(timeIntervalSince1970: ts)
+        } else {
+            refDate = Date()
+        }
+        let artworkUnchanged = (dict["artworkUnchanged"] as? Bool) ?? false
+
+        var artwork: NSImage? = (title == previousTitle) ? previousArtwork : nil
+        var dominantColor: Color = (title == previousTitle && previousArtwork != nil)
+            ? previousColor
+            : Color(red: 0.85, green: 0.35, blue: 0.48)
+
+        if artwork == nil,
+           !artworkUnchanged,
+           let base64 = dict["artworkBase64"] as? String,
+           let imgData = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
+           let nsImg = NSImage(data: imgData) {
+            artwork = nsImg
+            dominantColor = ArtworkColorExtractor.dominantAccentColor(from: nsImg)
+        }
+
+        let track = NowPlayingTrack(
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            elapsedTime: elapsed,
+            elapsedReferenceDate: refDate,
+            playbackRate: playbackRate,
+            isPlaying: isPlaying,
+            appName: "Now Playing",
+            artworkImage: artwork,
+            dominantColor: dominantColor
+        )
+        return (track, artworkUnchanged)
     }
 
     private nonisolated static func queryViaMediaRemoteBridge(
@@ -297,44 +632,12 @@ public final class MediaRemoteStreamService: ObservableObject {
             // (>64KB pipe buffer) never deadlocks the subprocess!
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
-
-            guard !data.isEmpty,
-                  let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let title = dict["title"] as? String,
-                  !title.isEmpty else {
-                return nil
-            }
-
-            let artist = (dict["artist"] as? String) ?? "Unknown Artist"
-            let album = (dict["album"] as? String) ?? ""
-            let duration = (dict["duration"] as? Double) ?? 200.0
-            let elapsed = (dict["elapsedTime"] as? Double) ?? 0.0
-            let isPlaying = (dict["isPlaying"] as? Bool) ?? false
-
-            var artwork: NSImage? = (title == previousTitle) ? previousArtwork : nil
-            var dominantColor: Color = (title == previousTitle && previousArtwork != nil)
-                ? previousColor
-                : Color(red: 0.85, green: 0.35, blue: 0.48)
-
-            if artwork == nil,
-               let base64 = dict["artworkBase64"] as? String,
-               let imgData = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
-               let nsImg = NSImage(data: imgData) {
-                artwork = nsImg
-                dominantColor = ArtworkColorExtractor.dominantAccentColor(from: nsImg)
-            }
-
-            return NowPlayingTrack(
-                title: title,
-                artist: artist,
-                album: album,
-                duration: duration,
-                elapsedTime: elapsed,
-                isPlaying: isPlaying,
-                appName: "Now Playing",
-                artworkImage: artwork,
-                dominantColor: dominantColor
-            )
+            return parseMediaRemoteJSONData(
+                data,
+                previousTitle: previousTitle,
+                previousArtwork: previousArtwork,
+                previousColor: previousColor
+            ).track
         } catch {
             return nil
         }

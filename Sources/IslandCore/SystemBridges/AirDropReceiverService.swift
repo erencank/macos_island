@@ -78,6 +78,12 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
     private var bannerDisappearedDuringTransferAt: Date?
     private var simulationTask: Task<Void, Never>?
     private var notificationCenterPollTimer: Timer?
+    private var axObserver: AXObserver?
+    private var axObservedPID: pid_t?
+    private var cachedNotificationCenterPID: pid_t?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isAXMonitorActive: Bool = false
+    private var isAXPollScheduled: Bool = false
     private var axAcceptElement: AXUIElement?
     private var axDeclineElement: AXUIElement?
     private var axShowInFinderElement: AXUIElement?
@@ -106,8 +112,13 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
         simulationTask?.cancel()
         simulationTask = nil
 
+        isAXMonitorActive = false
+        isAXPollScheduled = false
         notificationCenterPollTimer?.invalidate()
         notificationCenterPollTimer = nil
+        removeAXObserver()
+        removeWorkspaceObservers()
+        cachedNotificationCenterPID = nil
         axAcceptElement = nil
         axDeclineElement = nil
         axBannerElement = nil
@@ -609,10 +620,9 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
 
     public func triggerCompletionBannerAction(preferFinder: Bool) -> Bool {
         // Re-scan NotificationCenter right now in case the completion banner appeared after our last poll
-        if let ncApp = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == "com.apple.notificationcenterui"
-        }) {
-            let axApp = AXUIElementCreateApplication(ncApp.processIdentifier)
+        if let pid = resolveNotificationCenterPID() {
+            let axApp = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(axApp, 0.25)
             var alerts: [AXDiscoveredAirDropAlert] = []
             collectAirDropAlerts(from: axApp, depth: 0, into: &alerts)
             if let latest = alerts.first {
@@ -650,25 +660,152 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
         return triggerNotificationCenterAXAction(isAccept: true)
     }
 
+    private static let observedAXNotifications = [
+        kAXWindowCreatedNotification,
+        kAXCreatedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXLayoutChangedNotification,
+        kAXApplicationShownNotification
+    ]
+
     private func startNotificationCenterAXMonitor() {
         notificationCenterPollTimer?.invalidate()
+        notificationCenterPollTimer = nil
+        isAXMonitorActive = true
         lastLoggedAXTrustState = nil
+        registerWorkspaceObservers()
+
         let trusted = AXIsProcessTrusted()
         lastLoggedAXTrustState = trusted
         if trusted {
             print("[Island AirDrop] ✅ NotificationCenter AX monitor started (AXIsProcessTrusted: true)")
             restoreHiddenNotificationCenterWindowIfNeeded()
+            pollNotificationCenterForAirDropBanner()
         } else {
             print("[Island AirDrop] ⚠️ AXIsProcessTrusted is FALSE after rebuild! Please toggle Island OFF and ON in System Settings -> Privacy & Security -> Accessibility.")
             let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             let opts = [promptKey: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
         }
-        notificationCenterPollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        updateNotificationCenterFallbackTimer()
+    }
+
+    private func updateNotificationCenterFallbackTimer() {
+        notificationCenterPollTimer?.invalidate()
+        notificationCenterPollTimer = nil
+        guard isAXMonitorActive else { return }
+
+        let hasActiveRealSession = (activeSession != nil && activeSession?.isSimulated == false)
+        if hasActiveRealSession {
+            notificationCenterPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pollNotificationCenterForAirDropBanner()
+                }
+            }
+        } else if !AXIsProcessTrusted() || axObserver == nil {
+            notificationCenterPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.pollNotificationCenterForAirDropBanner()
+                }
+            }
+        }
+    }
+
+    private func scheduleCoalescedAXPoll() {
+        guard isAXMonitorActive, !isAXPollScheduled else { return }
+        isAXPollScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isAXMonitorActive else { return }
+                self.isAXPollScheduled = false
+                self.pollNotificationCenterForAirDropBanner()
+            }
+        }
+    }
+
+    private func resolveNotificationCenterPID() -> pid_t? {
+        if let pid = cachedNotificationCenterPID,
+           let running = NSRunningApplication(processIdentifier: pid),
+           !running.isTerminated {
+            return pid
+        }
+        let pid = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == "com.apple.notificationcenterui"
+        })?.processIdentifier
+        cachedNotificationCenterPID = pid
+        return pid
+    }
+
+    private func registerWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.apple.notificationcenterui" else { return }
+            MainActor.assumeIsolated {
+                self?.cachedNotificationCenterPID = app.processIdentifier
                 self?.pollNotificationCenterForAirDropBanner()
             }
         }
+        let termObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == "com.apple.notificationcenterui" else { return }
+            MainActor.assumeIsolated {
+                self?.cachedNotificationCenterPID = nil
+                self?.removeAXObserver()
+                self?.updateNotificationCenterFallbackTimer()
+            }
+        }
+        workspaceObservers = [launchObs, termObs]
+    }
+
+    private func removeWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func registerAXObserverIfNeeded(for pid: pid_t) {
+        guard axObservedPID != pid else { return }
+        removeAXObserver()
+
+        var created: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let service = Unmanaged<AirDropReceiverService>.fromOpaque(refcon).takeUnretainedValue()
+            MainActor.assumeIsolated { service.scheduleCoalescedAXPoll() }
+        }
+        guard AXObserverCreate(pid, callback, &created) == .success, let created else {
+            return
+        }
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let appElement = AXUIElementCreateApplication(pid)
+        for name in Self.observedAXNotifications {
+            AXObserverAddNotification(created, appElement, name as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        axObserver = created
+        axObservedPID = pid
+        updateNotificationCenterFallbackTimer()
+    }
+
+    private func removeAXObserver() {
+        if let axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(axObserver), .commonModes)
+        }
+        axObserver = nil
+        axObservedPID = nil
     }
 
     private struct AXDiscoveredAirDropAlert {
@@ -689,16 +826,18 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
                 restoreHiddenNotificationCenterWindowIfNeeded()
             } else {
                 print("[Island AirDrop] ⚠️ Accessibility permission became UNTRUSTED (AXIsProcessTrusted: false).")
+                removeAXObserver()
+                updateNotificationCenterFallbackTimer()
             }
         }
         guard trusted else { return }
-        guard let ncApp = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == "com.apple.notificationcenterui"
-        }) else {
+        guard let pid = resolveNotificationCenterPID() else {
             return
         }
+        registerAXObserverIfNeeded(for: pid)
 
-        let axApp = AXUIElementCreateApplication(ncApp.processIdentifier)
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.25)
         var alerts: [AXDiscoveredAirDropAlert] = []
         collectAirDropAlerts(from: axApp, depth: 0, into: &alerts)
 
@@ -901,11 +1040,24 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
     ) {
         guard depth <= 12 else { return }
 
-        let role = Self.axString(element, kAXRoleAttribute) ?? ""
+        let attrNames = [kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute] as CFArray
+        var valuesRef: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(
+            element,
+            attrNames,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        ) == .success,
+        let values = valuesRef as? [Any],
+        values.count == 3 else {
+            return
+        }
+
+        let role = values[0] as? String ?? ""
         // NotificationCenter exposes the frontmost app's whole menu bar; walking it blocks the main thread for seconds.
         if role == (kAXMenuBarRole as String) { return }
         let currentWindow = (role == (kAXWindowRole as String)) ? element : enclosingWindow
-        let subrole = Self.axString(element, kAXSubroleAttribute) ?? ""
+        let subrole = values[1] as? String ?? ""
         if subrole == "AXNotificationCenterAlert" || subrole == "AXNotificationCenterBanner" {
             var texts: [String] = []
             var buttons: [(String, AXUIElement)] = []
@@ -931,9 +1083,7 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
             }
         }
 
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement] {
+        if let children = values[2] as? [AXUIElement] {
             if role == (kAXScrollAreaRole as String), NotificationBannerScanner.isTray(children: children) {
                 return
             }
@@ -952,10 +1102,29 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
     ) {
         guard depth <= 10 else { return }
 
-        let role = Self.axString(element, kAXRoleAttribute) ?? ""
-        let title = Self.axString(element, kAXTitleAttribute) ?? ""
-        let val = Self.axString(element, kAXValueAttribute) ?? ""
-        let desc = Self.axString(element, kAXDescriptionAttribute) ?? ""
+        let attrNames = [
+            kAXRoleAttribute,
+            kAXTitleAttribute,
+            kAXValueAttribute,
+            kAXDescriptionAttribute,
+            kAXChildrenAttribute
+        ] as CFArray
+        var valuesRef: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(
+            element,
+            attrNames,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &valuesRef
+        ) == .success,
+        let values = valuesRef as? [Any],
+        values.count == 5 else {
+            return
+        }
+
+        let role = values[0] as? String ?? ""
+        let title = values[1] as? String ?? ""
+        let val = values[2] as? String ?? ""
+        let desc = values[3] as? String ?? ""
 
         for candidate in [title, val, desc] where !candidate.isEmpty {
             if !texts.contains(candidate) {
@@ -963,14 +1132,10 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
             }
         }
 
-        if role == (kAXProgressIndicatorRole as String) {
-            var rawValRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &rawValRef) == .success,
-               let num = rawValRef as? NSNumber {
-                let d = num.doubleValue
-                if d > 0.0 {
-                    progressValue = d > 1.0 ? min(1.0, d / 100.0) : d
-                }
+        if role == (kAXProgressIndicatorRole as String), let num = values[2] as? NSNumber {
+            let d = num.doubleValue
+            if d > 0.0 {
+                progressValue = d > 1.0 ? min(1.0, d / 100.0) : d
             }
         }
 
@@ -981,9 +1146,7 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
             }
         }
 
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement] {
+        if let children = values[4] as? [AXUIElement] {
             for child in children {
                 gatherTextsAndButtons(from: child, depth: depth + 1, texts: &texts, buttons: &buttons, progressValue: &progressValue)
             }
@@ -1448,7 +1611,12 @@ public final class AirDropReceiverService: NSObject, ObservableObject {
     }
 
     private func updateSession(_ session: AirDropTransferSession?) {
+        let hadRealSession = (activeSession != nil && activeSession?.isSimulated == false)
+        let hasRealSession = (session != nil && session?.isSimulated == false)
         activeSession = session
         onSessionUpdated?(session)
+        if hadRealSession != hasRealSession {
+            updateNotificationCenterFallbackTimer()
+        }
     }
 }

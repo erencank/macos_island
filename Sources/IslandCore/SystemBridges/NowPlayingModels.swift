@@ -10,6 +10,8 @@ public struct NowPlayingTrack: Equatable {
     public var album: String
     public var duration: TimeInterval
     public var elapsedTime: TimeInterval
+    public var elapsedReferenceDate: Date
+    public var playbackRate: Double
     public var isPlaying: Bool
     public var isShuffled: Bool
     public var appName: String
@@ -20,12 +22,23 @@ public struct NowPlayingTrack: Equatable {
         "\(title)///\(artist)"
     }
 
+    public func liveElapsedTime(at date: Date = Date()) -> TimeInterval {
+        guard isPlaying else {
+            return min(duration, max(0, elapsedTime))
+        }
+        let delta = max(0, date.timeIntervalSince(elapsedReferenceDate))
+        let rate = playbackRate > 0.01 ? playbackRate : 1.0
+        return min(duration, max(0, elapsedTime + delta * rate))
+    }
+
     public init(
         title: String,
         artist: String,
         album: String = "",
         duration: TimeInterval = 210,
         elapsedTime: TimeInterval = 0,
+        elapsedReferenceDate: Date = Date(),
+        playbackRate: Double? = nil,
         isPlaying: Bool = true,
         isShuffled: Bool = false,
         appName: String = "Music",
@@ -37,6 +50,8 @@ public struct NowPlayingTrack: Equatable {
         self.album = album
         self.duration = max(1, duration)
         self.elapsedTime = max(0, min(elapsedTime, max(1, duration)))
+        self.elapsedReferenceDate = elapsedReferenceDate
+        self.playbackRate = playbackRate ?? (isPlaying ? 1.0 : 0.0)
         self.isPlaying = isPlaying
         self.isShuffled = isShuffled
         self.appName = appName

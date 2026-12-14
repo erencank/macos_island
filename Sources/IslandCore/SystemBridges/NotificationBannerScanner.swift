@@ -9,10 +9,13 @@ public final class NotificationBannerScanner {
     /// banners render offscreen from frame 0, and restores it to `(0, 0)` when the tray opens.
     public var shouldParkOffscreen: Bool = false {
         didSet {
-            guard oldValue != shouldParkOffscreen, AXIsProcessTrusted() else { return }
+            guard oldValue != shouldParkOffscreen else { return }
+            updateParkingTimer()
+            guard AXIsProcessTrusted() else { return }
             if shouldParkOffscreen {
-                syncWindowParking()
+                syncWindowParking(forceIPC: true)
             } else {
+                lastAppliedParkingState = false
                 NotificationBannerDismisser.restoreWindowsOnscreen()
             }
         }
@@ -21,7 +24,7 @@ public final class NotificationBannerScanner {
     /// Set to `true` by `NotificationBridgePlugin` when a live banner from a non-hidden app is active.
     public var allowOnscreenForCurrentBanner: Bool = false
 
-    private static let notificationCenterBundleID = "com.apple.notificationcenterui"
+    private nonisolated static let notificationCenterBundleID = "com.apple.notificationcenterui"
     private static let bannerSubroles: Set<String> = [
         "AXNotificationCenterAlert",
         "AXNotificationCenterBanner",
@@ -43,37 +46,48 @@ public final class NotificationBannerScanner {
     ]
     private static let maxTreeDepth = 12
     private static let messagingTimeoutSeconds: Float = 0.25
-    private static let parkingPollInterval: TimeInterval = 0.1
+    private static let fallbackPollInterval: TimeInterval = 3.0
 
     private var parkingTimer: Timer?
     private var observer: AXObserver?
     private var observedPID: pid_t?
+    private var cachedNotificationCenterPID: pid_t?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var isSyncScheduled: Bool = false
+    private var lastAppliedParkingState: Bool?
     private static var isPerformingBannerAction = false
 
     public init() {}
 
     public func start() {
         stop()
+        registerWorkspaceObservers()
         if AXIsProcessTrusted() {
             if shouldParkOffscreen {
                 NotificationBannerDismisser.parkWindowsOffscreen()
+                lastAppliedParkingState = true
             } else {
                 NotificationBannerDismisser.restoreWindowsOnscreen()
+                lastAppliedParkingState = false
             }
         }
         guard AXIsProcessTrusted() else {
             IslandLogger.permissions.info("Notification banner interactor waiting for Accessibility permission")
-            scheduleParkingTimer()
+            updateParkingTimer()
             return
         }
-        scheduleParkingTimer()
-        syncWindowParking()
+        syncWindowParking(forceIPC: true)
+        updateParkingTimer()
     }
 
     public func stop() {
         parkingTimer?.invalidate()
         parkingTimer = nil
+        isSyncScheduled = false
+        lastAppliedParkingState = nil
+        removeWorkspaceObservers()
         removeObserver()
+        cachedNotificationCenterPID = nil
         allowOnscreenForCurrentBanner = false
         if AXIsProcessTrusted() {
             NotificationBannerDismisser.restoreWindowsOnscreen()
@@ -131,16 +145,20 @@ public final class NotificationBannerScanner {
         return lines.joined(separator: "\n")
     }
 
-    fileprivate func syncWindowParking() {
-        guard AXIsProcessTrusted(), let app = Self.notificationCenterApp() else { return }
-        registerObserverIfNeeded(for: app.processIdentifier)
+    fileprivate func syncWindowParking(forceIPC: Bool = false) {
+        guard AXIsProcessTrusted(), let pid = resolveNotificationCenterPID() else { return }
+        registerObserverIfNeeded(for: pid)
+        updateParkingTimer()
 
         guard shouldParkOffscreen else {
-            NotificationBannerDismisser.restoreWindowsOnscreen()
+            if forceIPC || lastAppliedParkingState != false {
+                lastAppliedParkingState = false
+                NotificationBannerDismisser.restoreWindowsOnscreen()
+            }
             return
         }
 
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
         var trayIsOpen = false
         var hasAnyBanner = false
@@ -150,20 +168,96 @@ public final class NotificationBannerScanner {
             allowOnscreenForCurrentBanner = false
         }
 
-        if trayIsOpen || allowOnscreenForCurrentBanner || Self.isPerformingBannerAction {
+        let shouldBeOnscreen = trayIsOpen || allowOnscreenForCurrentBanner || Self.isPerformingBannerAction
+        let wantsParked = !shouldBeOnscreen
+        guard forceIPC || lastAppliedParkingState != wantsParked else { return }
+        lastAppliedParkingState = wantsParked
+
+        if shouldBeOnscreen {
             NotificationBannerDismisser.restoreWindowsOnscreen()
         } else {
             NotificationBannerDismisser.parkWindowsOffscreen()
         }
     }
 
-    private func scheduleParkingTimer() {
-        parkingTimer = Timer.scheduledTimer(withTimeInterval: Self.parkingPollInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.syncWindowParking() }
+    private func scheduleCoalescedSync() {
+        guard !isSyncScheduled else { return }
+        isSyncScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isSyncScheduled = false
+                // AX notifications can accompany a newly spawned NC window, so check/park even if previously parked.
+                self.syncWindowParking(forceIPC: true)
+            }
+        }
+    }
+
+    private func updateParkingTimer() {
+        let needsFallbackTimer = !AXIsProcessTrusted() || observer == nil || shouldParkOffscreen
+        if needsFallbackTimer {
+            if parkingTimer == nil {
+                parkingTimer = Timer.scheduledTimer(withTimeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncWindowParking(forceIPC: false) }
+                }
+            }
+        } else {
+            parkingTimer?.invalidate()
+            parkingTimer = nil
         }
     }
 
     // MARK: - Observer
+
+    private func resolveNotificationCenterPID() -> pid_t? {
+        if let pid = cachedNotificationCenterPID,
+           let running = NSRunningApplication(processIdentifier: pid),
+           !running.isTerminated {
+            return pid
+        }
+        let pid = Self.notificationCenterApp()?.processIdentifier
+        cachedNotificationCenterPID = pid
+        return pid
+    }
+
+    private func registerWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.notificationCenterBundleID else { return }
+            MainActor.assumeIsolated {
+                self?.cachedNotificationCenterPID = app.processIdentifier
+                self?.syncWindowParking(forceIPC: true)
+            }
+        }
+        let termObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == Self.notificationCenterBundleID else { return }
+            MainActor.assumeIsolated {
+                self?.cachedNotificationCenterPID = nil
+                self?.removeObserver()
+                self?.updateParkingTimer()
+            }
+        }
+        workspaceObservers = [launchObs, termObs]
+    }
+
+    private func removeWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+    }
 
     private func registerObserverIfNeeded(for pid: pid_t) {
         guard observedPID != pid else { return }
@@ -173,7 +267,7 @@ public final class NotificationBannerScanner {
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
             let scanner = Unmanaged<NotificationBannerScanner>.fromOpaque(refcon).takeUnretainedValue()
-            MainActor.assumeIsolated { scanner.syncWindowParking() }
+            MainActor.assumeIsolated { scanner.scheduleCoalescedSync() }
         }
         guard AXObserverCreate(pid, callback, &created) == .success, let created else {
             IslandLogger.system.error("Notification banner interactor could not create AXObserver")
