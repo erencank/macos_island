@@ -3,90 +3,81 @@ import Foundation
 public struct SlackNotificationParser: AppNotificationParser {
     public static let appName = "Slack"
     public var appName: String { Self.appName }
+    public let bundleIdentifiers: Set<String> = ["com.tinyspeck.slackmacgap"]
 
     public init() {}
 
-    public func parse(_ banner: RawBanner) -> IslandNotification? {
-        guard BannerTextCleaner.mentionsApp(banner, appName: appName) else { return nil }
-        let content = BannerTextCleaner.contentTexts(of: banner, appName: appName)
-        guard let first = content.first else { return nil }
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        let workspace = BannerTextCleaner.trim(record.title ?? "")
+        let target = BannerTextCleaner.trim(record.subtitle ?? "")
+        let rawBody = BannerTextCleaner.trim(record.body ?? "")
 
-        if content.count >= 3 {
-            let target = content[1]
-            let rawMessage = content[content.count - 1]
+        var sender = ""
+        var body = rawBody
 
-            var sender = ""
-            var body = rawMessage
-
-            if let colonIndex = rawMessage.firstIndex(of: ":") {
-                let candidateSender = String(rawMessage[..<colonIndex]).trimmingCharacters(in: .whitespaces)
-                let candidateBody = String(rawMessage[rawMessage.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
-                if !candidateSender.isEmpty, candidateSender.count <= 40, !candidateSender.contains("\n") {
-                    sender = candidateSender
-                    body = candidateBody
-                }
+        if let colonIndex = rawBody.firstIndex(of: ":") {
+            let candidateSender = String(rawBody[..<colonIndex]).trimmingCharacters(in: .whitespaces)
+            let candidateBody = String(rawBody[rawBody.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
+            if !candidateSender.isEmpty, candidateSender.count <= 40, !candidateSender.contains("\n") {
+                sender = candidateSender
+                body = candidateBody
             }
-
-            var channel: String?
-            if sender.isEmpty {
-                sender = target
-                channel = nil
-            } else if target.caseInsensitiveCompare(sender) == .orderedSame {
-                channel = nil
-            } else {
-                channel = target.hasPrefix("#") ? target : (target.contains(",") ? target : "#\(target)")
-            }
-
-            return IslandNotification(
-                appName: appName,
-                kind: .message,
-                sender: sender,
-                channel: channel,
-                body: body,
-                canReply: banner.canReply,
-                threadKey: IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
-            )
         }
 
-        let body = content.count > 1 ? content[content.count - 1] : ""
-        var title = first
         var channel: String?
-
-        if let match = Self.channelPattern.firstMatch(in: title) {
-            channel = match.channel
-            title = match.remainder
+        if sender.isEmpty {
+            sender = !target.isEmpty ? target : workspace
+            channel = nil
+        } else if target.isEmpty || target.caseInsensitiveCompare(sender) == .orderedSame {
+            channel = nil
+        } else {
+            channel = target.hasPrefix("#") ? target : (target.contains(",") ? target : "#\(target)")
         }
 
-        let sender = Self.stripLeadIn(title)
+        guard !sender.isEmpty else { return nil }
+
+        let threadKey: String?
+        if let nativeThread = record.threadIdentifier.map(BannerTextCleaner.trim), !nativeThread.isEmpty {
+            threadKey = "slack|\(nativeThread)"
+        } else {
+            threadKey = IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
+        }
+
         return IslandNotification(
             appName: appName,
+            bundleID: record.bundleID,
             kind: .message,
             sender: sender,
             channel: channel,
             body: body,
-            canReply: banner.canReply,
-            threadKey: IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
+            canReply: record.canReply,
+            threadKey: threadKey,
+            deepLinkURL: Self.deepLinkURL(from: record.identifier)
         )
     }
 
-    private static func stripLeadIn(_ title: String) -> String {
-        var result = title
-        for prefix in ["New message from ", "New message in ", "Message from "] where result.hasPrefix(prefix) {
-            result = String(result.dropFirst(prefix.count))
+    static func deepLinkURL(from identifier: String?) -> URL? {
+        guard let identifier else { return nil }
+        let parts = identifier.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, parts[1] == "msg", !parts[0].isEmpty, !parts[2].isEmpty else {
+            return nil
         }
-        return result.trimmingCharacters(in: .whitespaces)
-    }
 
-    private enum channelPattern {
-        static func firstMatch(in title: String) -> (channel: String, remainder: String)? {
-            let pattern = #"^(.*?)\s*(?:\(|\bin\s+)?(#[^\s)]+)\)?$"#
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
-                  let remainderRange = Range(match.range(at: 1), in: title),
-                  let channelRange = Range(match.range(at: 2), in: title) else {
-                return nil
-            }
-            return (String(title[channelRange]), String(title[remainderRange]))
+        var queryItems = [
+            URLQueryItem(name: "team", value: parts[0]),
+            URLQueryItem(name: "id", value: parts[2])
+        ]
+        if parts.count >= 4, !parts[3].isEmpty {
+            queryItems.append(URLQueryItem(name: "message", value: parts[3]))
         }
+        if parts.count >= 5, !parts[4].isEmpty {
+            queryItems.append(URLQueryItem(name: "thread_ts", value: parts[4]))
+        }
+
+        var components = URLComponents()
+        components.scheme = "slack"
+        components.host = "channel"
+        components.queryItems = queryItems
+        return components.url
     }
 }

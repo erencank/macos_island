@@ -3,6 +3,21 @@ import SwiftUI
 
 enum NotificationAppIcon {
     @MainActor
+    static func image(for notification: IslandNotification) -> NSImage? {
+        if let bundleID = notification.bundleID {
+            if let runningIcon = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame
+            })?.icon {
+                return runningIcon
+            }
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                return NSWorkspace.shared.icon(forFile: appURL.path)
+            }
+        }
+        return image(forAppNamed: notification.appName)
+    }
+
+    @MainActor
     static func image(forAppNamed name: String) -> NSImage? {
         let target = BannerTextCleaner.trim(name)
         if let icon = NSWorkspace.shared.runningApplications.first(where: {
@@ -28,7 +43,7 @@ public struct NotificationCompactLeadingView: View {
     }
 
     public var body: some View {
-        if let icon = NotificationAppIcon.image(forAppNamed: notification.appName) {
+        if let icon = NotificationAppIcon.image(for: notification) {
             Image(nsImage: icon)
                 .resizable()
                 .frame(width: 20, height: 20)

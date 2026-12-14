@@ -544,16 +544,20 @@ public struct CompactNowPlayingLeadingView: View {
                     .scaleEffect(glowScale)
                     .opacity(glowOpacity)
 
-                if let track = track {
-                    AlbumArtworkThumbnail(
-                        image: track.artworkImage,
-                        accentColor: track.dominantColor,
-                        size: 20,
-                        cornerRadius: 5
-                    )
-                    .id(trackKey)
-                    .transition(directionalTrackTransition(direction: direction))
+                ZStack {
+                    if let track = track {
+                        AlbumArtworkThumbnail(
+                            image: track.artworkImage,
+                            accentColor: track.dominantColor,
+                            size: 20,
+                            cornerRadius: 5
+                        )
+                        .id(trackKey)
+                        .transition(directionalTrackTransition(direction: direction))
+                    }
                 }
+                .frame(width: 20, height: 20)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
             .frame(width: 20, height: 20)
 
@@ -851,6 +855,7 @@ public final class NowPlayingPlugin: ObservableObject, NotchPlugin {
         let leftWingWidth: CGFloat = isShowingTrackInfo ? Self.computeTrackInfoWingWidth(for: track) : 34
 
         let payload = NotchActivityPayload(
+            id: id,
             pluginID: id,
             priority: .background,
             posture: .compactWings,

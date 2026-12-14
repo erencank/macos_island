@@ -1,19 +1,17 @@
 import AppKit
 import ApplicationServices
 
-/// Reads Notification Center banners through Accessibility and publishes them app-agnostically.
-/// An `AXObserver` triggers immediate scans; a fast timer is the fallback when the observer misses events.
+/// Manages Notification Center banner parking/restoring and on-demand Accessibility interactions
+/// (inline reply text injection, call button presses, and fallback banner opening).
 @MainActor
 public final class NotificationBannerScanner {
-    public var onBannersChanged: (([RawBanner]) -> Void)?
-
     /// When `true`, keeps the Notification Center window parked offscreen while idle so incoming
     /// banners render offscreen from frame 0, and restores it to `(0, 0)` when the tray opens.
     public var shouldParkOffscreen: Bool = false {
         didSet {
             guard oldValue != shouldParkOffscreen, AXIsProcessTrusted() else { return }
             if shouldParkOffscreen {
-                scan()
+                syncWindowParking()
             } else {
                 NotificationBannerDismisser.restoreWindowsOnscreen()
             }
@@ -24,7 +22,16 @@ public final class NotificationBannerScanner {
     public var allowOnscreenForCurrentBanner: Bool = false
 
     private static let notificationCenterBundleID = "com.apple.notificationcenterui"
-    private static let bannerSubroles: Set<String> = ["AXNotificationCenterAlert", "AXNotificationCenterBanner"]
+    private static let bannerSubroles: Set<String> = [
+        "AXNotificationCenterAlert",
+        "AXNotificationCenterBanner",
+        "AXNotificationCenterAlertStack",
+        "AXNotificationCenterBannerStack"
+    ]
+    private static let stackSubroles: Set<String> = [
+        "AXNotificationCenterAlertStack",
+        "AXNotificationCenterBannerStack"
+    ]
     private static let widgetGridRole = "AXOpaqueProviderGroup"
     private static let observedNotifications = [
         kAXWindowCreatedNotification,
@@ -36,12 +43,12 @@ public final class NotificationBannerScanner {
     ]
     private static let maxTreeDepth = 12
     private static let messagingTimeoutSeconds: Float = 0.25
-    private static let fallbackPollInterval: TimeInterval = 0.04
+    private static let parkingPollInterval: TimeInterval = 0.1
 
-    private var fallbackTimer: Timer?
+    private var parkingTimer: Timer?
     private var observer: AXObserver?
     private var observedPID: pid_t?
-    private var lastKeys: [String] = []
+    private static var isPerformingBannerAction = false
 
     public init() {}
 
@@ -55,23 +62,64 @@ public final class NotificationBannerScanner {
             }
         }
         guard AXIsProcessTrusted() else {
-            IslandLogger.permissions.info("Notification scanner waiting for Accessibility permission")
-            scheduleFallbackTimer()
+            IslandLogger.permissions.info("Notification banner interactor waiting for Accessibility permission")
+            scheduleParkingTimer()
             return
         }
-        scheduleFallbackTimer()
-        scan()
+        scheduleParkingTimer()
+        syncWindowParking()
     }
 
     public func stop() {
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
+        parkingTimer?.invalidate()
+        parkingTimer = nil
         removeObserver()
-        lastKeys = []
         allowOnscreenForCurrentBanner = false
         if AXIsProcessTrusted() {
             NotificationBannerDismisser.restoreWindowsOnscreen()
         }
+    }
+
+    /// Builds on-demand Accessibility actions for a database notification record.
+    public func actions(appName: String, bundleID: String? = nil, matchingTexts: [String]) -> BannerActions {
+        BannerActions(
+            isBannerAlive: {
+                guard AXIsProcessTrusted() else { return false }
+                return !Self.matchingBanners(appName: appName, targetTexts: matchingTexts).isEmpty
+            },
+            pressBanner: {
+                guard AXIsProcessTrusted() else { return false }
+                return Self.pressMatchingBanner(appName: appName, bundleID: bundleID, matchingTexts: matchingTexts)
+            },
+            hideBanner: {
+                guard AXIsProcessTrusted() else { return }
+                if let match = Self.preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
+                    NotificationBannerDismisser.hideWindow(match.window)
+                } else {
+                    NotificationBannerDismisser.parkWindowsOffscreen()
+                }
+            },
+            beginReply: {
+                guard AXIsProcessTrusted() else { return false }
+                return Self.beginReply(appName: appName, matchingTexts: matchingTexts)
+            },
+            cancelReply: {
+                guard AXIsProcessTrusted() else { return }
+                Self.cancelReply(appName: appName, matchingTexts: matchingTexts)
+            },
+            sendReply: { text in
+                guard AXIsProcessTrusted() else { return false }
+                return Self.sendReply(text, appName: appName, matchingTexts: matchingTexts)
+            },
+            acceptCall: {
+                guard AXIsProcessTrusted() else { return false }
+                return Self.pressCallButton(matching: Self.acceptCallKeywords, appName: appName, matchingTexts: matchingTexts)
+            },
+            declineCall: {
+                guard AXIsProcessTrusted() else { return false }
+                return Self.pressCallButton(matching: Self.declineCallKeywords, appName: appName, matchingTexts: matchingTexts)
+            }
+        )
     }
 
     /// Dumps the whole Notification Center AX tree for diagnosing app-specific banner layouts.
@@ -83,39 +131,35 @@ public final class NotificationBannerScanner {
         return lines.joined(separator: "\n")
     }
 
-    fileprivate func scan() {
+    fileprivate func syncWindowParking() {
         guard AXIsProcessTrusted(), let app = Self.notificationCenterApp() else { return }
         registerObserverIfNeeded(for: app.processIdentifier)
 
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
-        let scanStart = DispatchTime.now()
-        var banners: [RawBanner] = []
-        var trayIsOpen = false
-        Self.collectBanners(from: appElement, enclosingWindow: nil, depth: 0, into: &banners, trayIsOpen: &trayIsOpen)
-        let scanMilliseconds = (DispatchTime.now().uptimeNanoseconds - scanStart.uptimeNanoseconds) / 1_000_000
-
-        let keys = banners.map(\.key)
-        if keys != lastKeys {
-            lastKeys = keys
-            if banners.isEmpty {
-                allowOnscreenForCurrentBanner = false
-            } else {
-                IslandLogger.system.info("Notification scan found banners in \(scanMilliseconds, privacy: .public) ms")
-            }
-            onBannersChanged?(banners)
+        guard shouldParkOffscreen else {
+            NotificationBannerDismisser.restoreWindowsOnscreen()
+            return
         }
 
-        if trayIsOpen || allowOnscreenForCurrentBanner || !shouldParkOffscreen {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
+        var trayIsOpen = false
+        var hasAnyBanner = false
+        Self.inspectWindowState(from: appElement, depth: 0, trayIsOpen: &trayIsOpen, hasAnyBanner: &hasAnyBanner)
+
+        if !hasAnyBanner {
+            allowOnscreenForCurrentBanner = false
+        }
+
+        if trayIsOpen || allowOnscreenForCurrentBanner || Self.isPerformingBannerAction {
             NotificationBannerDismisser.restoreWindowsOnscreen()
         } else {
             NotificationBannerDismisser.parkWindowsOffscreen()
         }
     }
 
-    private func scheduleFallbackTimer() {
-        fallbackTimer = Timer.scheduledTimer(withTimeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scan() }
+    private func scheduleParkingTimer() {
+        parkingTimer = Timer.scheduledTimer(withTimeInterval: Self.parkingPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncWindowParking() }
         }
     }
 
@@ -129,10 +173,10 @@ public final class NotificationBannerScanner {
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
             let scanner = Unmanaged<NotificationBannerScanner>.fromOpaque(refcon).takeUnretainedValue()
-            MainActor.assumeIsolated { scanner.scan() }
+            MainActor.assumeIsolated { scanner.syncWindowParking() }
         }
         guard AXObserverCreate(pid, callback, &created) == .success, let created else {
-            IslandLogger.system.error("Notification scanner could not create AXObserver")
+            IslandLogger.system.error("Notification banner interactor could not create AXObserver")
             return
         }
 
@@ -165,54 +209,29 @@ public final class NotificationBannerScanner {
         children.contains { string($0, kAXRoleAttribute) == widgetGridRole }
     }
 
-    private static func collectBanners(
+    private static func inspectWindowState(
         from element: AXUIElement,
-        enclosingWindow: AXUIElement? = nil,
         depth: Int,
-        into banners: inout [RawBanner],
-        trayIsOpen: inout Bool
+        trayIsOpen: inout Bool,
+        hasAnyBanner: inout Bool
     ) {
-        guard depth <= maxTreeDepth else { return }
-
-        // Notification Center exposes the frontmost app's entire menu bar; walking it takes seconds.
+        guard depth <= maxTreeDepth, !trayIsOpen else { return }
         let node = attributes(of: element)
         if node.role == kAXMenuBarRole { return }
-        let currentWindow = (node.role == kAXWindowRole) ? element : enclosingWindow
         if node.role == kAXScrollAreaRole, isTray(children: node.children) {
             trayIsOpen = true
             return
         }
-
         if bannerSubroles.contains(node.subrole) {
-            var texts: [String] = []
-            var buttons: [BannerButton] = []
-            gatherContent(from: element, depth: 0, texts: &texts, buttons: &buttons)
-            let canReply = detectCanReply(on: element, texts: texts)
-            let candidate = RawBanner(
-                texts: texts,
-                buttons: buttons,
-                canReply: canReply,
-                isBannerAlive: { string(element, kAXRoleAttribute) != nil },
-                pressBanner: { pressBanner(element, window: currentWindow) },
-                hideBanner: { NotificationBannerDismisser.hideWindow(currentWindow) },
-                beginReply: { beginReply(on: element) },
-                sendReply: { text in sendReply(text, on: element) }
-            )
-            banners.append(candidate)
+            hasAnyBanner = true
             return
         }
-
         for child in node.children {
-            collectBanners(from: child, enclosingWindow: currentWindow, depth: depth + 1, into: &banners, trayIsOpen: &trayIsOpen)
+            inspectWindowState(from: child, depth: depth + 1, trayIsOpen: &trayIsOpen, hasAnyBanner: &hasAnyBanner)
         }
     }
 
-    private static func gatherContent(
-        from element: AXUIElement,
-        depth: Int,
-        texts: inout [String],
-        buttons: inout [BannerButton]
-    ) {
+    private static func gatherTexts(from element: AXUIElement, depth: Int, texts: inout [String]) {
         guard depth <= maxTreeDepth else { return }
 
         let node = attributes(of: element)
@@ -220,16 +239,8 @@ public final class NotificationBannerScanner {
         for candidate in [node.title, node.value, node.description] where !candidate.isEmpty && !texts.contains(candidate) {
             texts.append(candidate)
         }
-
-        if node.role == kAXButtonRole || node.role == kAXMenuButtonRole {
-            let label = [node.title, node.description, node.value].first { !$0.isEmpty } ?? ""
-            if !label.isEmpty {
-                buttons.append(BannerButton(title: label, press: { press(element) }))
-            }
-        }
-
         for child in node.children {
-            gatherContent(from: child, depth: depth + 1, texts: &texts, buttons: &buttons)
+            gatherTexts(from: child, depth: depth + 1, texts: &texts)
         }
     }
 
@@ -306,20 +317,225 @@ public final class NotificationBannerScanner {
         return true
     }
 
-    private static func pressBanner(_ element: AXUIElement, window: AXUIElement?) -> Bool {
-        let wasOffscreen = window.map { NotificationBannerDismisser.isOffscreen($0) } ?? false
-        if let window {
-            NotificationBannerDismisser.setWindowPosition(window, to: .zero)
-        } else {
-            NotificationBannerDismisser.restoreWindowsOnscreen()
+    private struct BannerSnapshot {
+        let element: AXUIElement
+        let window: AXUIElement?
+        let subrole: String
+        let texts: [String]
+    }
+
+    private static func allSnapshots() -> [BannerSnapshot] {
+        guard let app = notificationCenterApp() else { return [] }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, messagingTimeoutSeconds)
+        var snapshots: [BannerSnapshot] = []
+        collectSnapshots(from: appElement, enclosingWindow: nil, depth: 0, into: &snapshots)
+        return snapshots
+    }
+
+    private static func collectSnapshots(
+        from element: AXUIElement,
+        enclosingWindow: AXUIElement?,
+        depth: Int,
+        into snapshots: inout [BannerSnapshot]
+    ) {
+        guard depth <= maxTreeDepth else { return }
+        let node = attributes(of: element)
+        if node.role == kAXMenuBarRole { return }
+        let currentWindow = (node.role == kAXWindowRole) ? element : enclosingWindow
+        if node.role == kAXScrollAreaRole, isTray(children: node.children) {
+            return
         }
-        if press(element) {
+        if bannerSubroles.contains(node.subrole) {
+            var texts: [String] = []
+            gatherTexts(from: element, depth: 0, texts: &texts)
+            snapshots.append(BannerSnapshot(element: element, window: currentWindow, subrole: node.subrole, texts: texts))
+            return
+        }
+        for child in node.children {
+            collectSnapshots(from: child, enclosingWindow: currentWindow, depth: depth + 1, into: &snapshots)
+        }
+    }
+
+    private static func appPrefix(from texts: [String]) -> String {
+        guard let first = texts.first else { return "" }
+        let head = first.split(separator: ",", maxSplits: 1).first.map(String.init) ?? first
+        return BannerTextCleaner.trim(head).lowercased()
+    }
+
+    private static func meaningfulLines(from texts: [String]) -> [String] {
+        let cleaned = texts
+            .map { BannerTextCleaner.trim($0) }
+            .filter {
+                !$0.isEmpty
+                    && !BannerTextCleaner.isTimeMarker($0)
+                    && !BannerTextCleaner.isActionChrome($0)
+                    && !BannerTextCleaner.isTrayText($0)
+            }
+        guard cleaned.count > 1 else { return cleaned }
+        let individual = cleaned.filter { candidate in
+            let containedCount = cleaned.filter { $0 != candidate && candidate.contains($0) }.count
+            return containedCount < 2
+        }
+        return individual.isEmpty ? cleaned : individual
+    }
+
+    private static func stripLeadingHash(_ text: String) -> String {
+        text.hasPrefix("#") ? String(text.dropFirst()) : text
+    }
+
+    private static func lineMatches(_ target: String, _ candidate: String) -> Bool {
+        let t = target.lowercased()
+        let c = candidate.lowercased()
+        if t == c || stripLeadingHash(t) == stripLeadingHash(c) {
             return true
         }
-        if wasOffscreen {
-            NotificationBannerDismisser.hideWindow(window)
+        if c.count >= 6 && t.count >= 6 && (c.contains(t) || t.contains(c)) {
+            return true
+        }
+        // Handles emoji shortcode vs Unicode emoji differences at the end of message bodies
+        let prefixLen = min(t.count, c.count)
+        if prefixLen >= 10 && t.prefix(10) == c.prefix(10) {
+            return true
         }
         return false
+    }
+
+    private static let knownAppPrefixes: Set<String> = [
+        "slack", "whatsapp", "microsoft teams", "teams", "microsoft outlook", "outlook", "mail", "messages"
+    ]
+
+    private static func matchScore(candidateTexts: [String], appName: String, targetTexts: [String]) -> Int? {
+        let appLower = BannerTextCleaner.trim(appName).lowercased()
+        let candidateApp = appPrefix(from: candidateTexts)
+        if !appLower.isEmpty && !candidateApp.isEmpty && knownAppPrefixes.contains(candidateApp) {
+            let appMatches = candidateApp == appLower
+                || appLower.contains(candidateApp)
+                || candidateApp.contains(appLower)
+            if !appMatches { return nil }
+        }
+
+        let targetLines = meaningfulLines(from: targetTexts)
+        guard !targetLines.isEmpty else { return nil }
+        let candidateLines = meaningfulLines(from: candidateTexts)
+
+        let matchedCount = targetLines.filter { target in
+            candidateLines.contains { lineMatches(target, $0) }
+        }.count
+
+        let requiredMatches = targetLines.count <= 2 ? targetLines.count : max(2, targetLines.count - 1)
+        guard matchedCount >= requiredMatches else { return nil }
+        return matchedCount
+    }
+
+    private static func matchingBanners(appName: String, targetTexts: [String]) -> [BannerSnapshot] {
+        let scored = allSnapshots().compactMap { snapshot -> (snapshot: BannerSnapshot, score: Int)? in
+            guard let score = matchScore(candidateTexts: snapshot.texts, appName: appName, targetTexts: targetTexts) else {
+                return nil
+            }
+            return (snapshot, score)
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return !stackSubroles.contains(lhs.snapshot.subrole) && stackSubroles.contains(rhs.snapshot.subrole)
+            }
+            .map(\.snapshot)
+    }
+
+    private static func preferredMatchingBanner(appName: String, targetTexts: [String]) -> BannerSnapshot? {
+        let matches = matchingBanners(appName: appName, targetTexts: targetTexts)
+        return matches.first { !stackSubroles.contains($0.subrole) } ?? matches.first
+    }
+
+    private static func expandStackAndMatch(_ stack: BannerSnapshot, appName: String, matchingTexts: [String]) -> BannerSnapshot? {
+        guard press(stack.element) else { return nil }
+        for _ in 0..<4 {
+            Thread.sleep(forTimeInterval: 0.04)
+            let matches = matchingBanners(appName: appName, targetTexts: matchingTexts)
+            if let unstacked = matches.first(where: { !stackSubroles.contains($0.subrole) }) {
+                return unstacked
+            }
+        }
+        return nil
+    }
+
+    private static func isTargetAppFrontmost(bundleID: String?, appName: String) -> Bool {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+        if let bundleID,
+           let frontBundleID = frontmost.bundleIdentifier,
+           frontBundleID.caseInsensitiveCompare(bundleID) == .orderedSame {
+            return true
+        }
+        let target = BannerTextCleaner.trim(appName)
+        if !target.isEmpty, let localized = frontmost.localizedName {
+            return BannerTextCleaner.trim(localized).caseInsensitiveCompare(target) == .orderedSame
+        }
+        return false
+    }
+
+    private static func pressMatchingBanner(appName: String, bundleID: String?, matchingTexts: [String]) -> Bool {
+        isPerformingBannerAction = true
+        defer { isPerformingBannerAction = false }
+
+        let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
+        NotificationBannerDismisser.restoreWindowsOnscreen()
+        if wasOffscreen {
+            Thread.sleep(forTimeInterval: 0.04)
+        }
+
+        if var live = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
+            if findInputElement(in: live.element) != nil || findButton(in: live.element, matching: hideDetailsKeywords) != nil {
+                _ = collapseIfExpanded(live.element)
+                Thread.sleep(forTimeInterval: 0.05)
+                if let refreshed = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
+                    live = refreshed
+                }
+            }
+
+            let pressed: Bool
+            if stackSubroles.contains(live.subrole) {
+                if let unstacked = expandStackAndMatch(live, appName: appName, matchingTexts: matchingTexts) {
+                    pressed = press(unstacked.element)
+                } else {
+                    pressed = false
+                }
+            } else {
+                pressed = press(live.element)
+            }
+
+            if pressed {
+                Thread.sleep(forTimeInterval: 0.15)
+                if isTargetAppFrontmost(bundleID: bundleID, appName: appName)
+                    || preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) == nil {
+                    return true
+                }
+            }
+        }
+
+        if wasOffscreen {
+            NotificationBannerDismisser.parkWindowsOffscreen()
+        }
+        return false
+    }
+
+    private static func pressCallButton(matching keywords: Set<String>, appName: String, matchingTexts: [String]) -> Bool {
+        isPerformingBannerAction = true
+        defer { isPerformingBannerAction = false }
+
+        let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
+        NotificationBannerDismisser.restoreWindowsOnscreen()
+        defer {
+            if wasOffscreen {
+                NotificationBannerDismisser.parkWindowsOffscreen()
+            }
+        }
+
+        guard let live = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts),
+              let button = findButton(in: live.element, matching: keywords) else {
+            return false
+        }
+        return press(button)
     }
 
     // MARK: - Banner Reply Support
@@ -334,20 +550,16 @@ public final class NotificationBannerScanner {
         "show details", "details weergeven", "details einblenden",
         "afficher les détails", "ver detalles", "mostra dettagli"
     ]
-
-    private static func detectCanReply(on bannerElement: AXUIElement, texts: [String]) -> Bool {
-        let actions = actionNames(of: bannerElement)
-        if hasAction(in: actions, matching: replyKeywords) { return true }
-        if findButton(in: bannerElement, matching: replyKeywords) != nil { return true }
-        if findInputElement(in: bannerElement) != nil { return true }
-        if hasAction(in: actions, matching: sendKeywords) { return true }
-
-        let isKnownMessenger = texts.first.map { $0.lowercased().contains("whatsapp") } ?? false
-        if isKnownMessenger && hasAction(in: actions, matching: showDetailsKeywords) {
-            return true
-        }
-        return false
-    }
+    private static let hideDetailsKeywords: Set<String> = [
+        "hide details", "details verbergen", "details ausblenden",
+        "masquer les détails", "ocultar detalles", "nascondi dettagli"
+    ]
+    private static let acceptCallKeywords: Set<String> = [
+        "accept", "answer", "accepteren", "beantwoorden"
+    ]
+    private static let declineCallKeywords: Set<String> = [
+        "decline", "reject", "weiger", "weigeren"
+    ]
 
     private static let inputRoles: Set<String> = [
         kAXTextAreaRole as String,
@@ -411,10 +623,6 @@ public final class NotificationBannerScanner {
         return names
     }
 
-    private static func hasAction(in actions: [String], matching keywords: Set<String>) -> Bool {
-        matchingAction(in: actions, matching: keywords) != nil
-    }
-
     private static func matchingAction(in actions: [String], matching keywords: Set<String>) -> String? {
         actions.first { action in
             let lowered = BannerTextCleaner.trim(action).lowercased()
@@ -443,64 +651,272 @@ public final class NotificationBannerScanner {
         return false
     }
 
-    private static func beginReply(on bannerElement: AXUIElement) -> Bool {
-        if let existing = findInputElement(in: bannerElement) {
-            AXUIElementSetAttributeValue(existing, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            return true
+    @discardableResult
+    private static func collapseIfExpanded(_ bannerElement: AXUIElement) -> Bool {
+        if let inputArea = findInputElement(in: bannerElement) {
+            AXUIElementSetAttributeValue(inputArea, kAXValueAttribute as CFString, "" as CFTypeRef)
         }
-
-        if triggerReplyAction(on: bannerElement) {
-            return true
+        if let hideButton = findButton(in: bannerElement, matching: hideDetailsKeywords) {
+            return press(hideButton)
         }
-        if performAction(on: bannerElement, matching: showDetailsKeywords) {
-            return true
-        }
-        return false
+        return performAction(on: bannerElement, matching: hideDetailsKeywords)
     }
 
-    private static func sendReply(_ text: String, on bannerElement: AXUIElement) -> Bool {
-        var inputArea = findInputElement(in: bannerElement)
-        if inputArea == nil {
-            var triedShowDetails = false
-            if !triggerReplyAction(on: bannerElement) {
-                triedShowDetails = performAction(on: bannerElement, matching: showDetailsKeywords)
+    private static func ensureInputArea(
+        in initial: BannerSnapshot,
+        appName: String,
+        matchingTexts: [String],
+        maxAttempts: Int,
+        pollInterval: TimeInterval
+    ) -> (snapshot: BannerSnapshot, inputArea: AXUIElement)? {
+        var current = initial
+        if let existing = findInputElement(in: current.element) {
+            return (current, existing)
+        }
+        var triedShowDetails = false
+        if !triggerReplyAction(on: current.element) {
+            triedShowDetails = performAction(on: current.element, matching: showDetailsKeywords)
+        }
+        for attempt in 0..<maxAttempts {
+            Thread.sleep(forTimeInterval: pollInterval)
+            if let refreshed = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
+                current = refreshed
             }
-            for attempt in 0..<10 {
-                Thread.sleep(forTimeInterval: 0.03)
-                inputArea = findInputElement(in: bannerElement)
-                if inputArea != nil { break }
-                if attempt == 4 {
-                    if !triedShowDetails {
-                        triedShowDetails = performAction(on: bannerElement, matching: showDetailsKeywords)
-                    }
-                    _ = triggerReplyAction(on: bannerElement)
+            if let found = findInputElement(in: current.element) {
+                return (current, found)
+            }
+            if attempt == maxAttempts / 2 {
+                if !triedShowDetails {
+                    triedShowDetails = performAction(on: current.element, matching: showDetailsKeywords)
                 }
+                _ = triggerReplyAction(on: current.element)
+            }
+        }
+        return nil
+    }
+
+    private static func dispatchEvent(_ event: CGEvent, toPid pid: pid_t, useHIDTap: Bool) {
+        if useHIDTap {
+            event.post(tap: .cghidEventTap)
+        } else {
+            event.postToPid(pid)
+        }
+    }
+
+    private static func postUnicodeString(_ text: String, toPid pid: pid_t, useHIDTap: Bool) {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        let maxChunkSize = 20
+        var index = 0
+        while index < utf16.count {
+            var end = min(index + maxChunkSize, utf16.count)
+            if end < utf16.count, UTF16.isLeadSurrogate(utf16[end - 1]) {
+                end -= 1
+            }
+            if end == index {
+                end = min(index + 1, utf16.count)
+            }
+            let chunk = Array(utf16[index..<end])
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                chunk.withUnsafeBufferPointer { ptr in
+                    guard let base = ptr.baseAddress else { return }
+                    down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: base)
+                    up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: base)
+                }
+                dispatchEvent(down, toPid: pid, useHIDTap: useHIDTap)
+                dispatchEvent(up, toPid: pid, useHIDTap: useHIDTap)
+            }
+            index = end
+        }
+    }
+
+    private static func postVirtualKey(_ keyCode: CGKeyCode, toPid pid: pid_t, useHIDTap: Bool) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+           let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+            down.flags = []
+            up.flags = []
+            dispatchEvent(down, toPid: pid, useHIDTap: useHIDTap)
+            dispatchEvent(up, toPid: pid, useHIDTap: useHIDTap)
+        }
+    }
+
+    private static func setCaretToEnd(of element: AXUIElement, length: Int) {
+        var range = CFRange(location: length, length: 0)
+        if let rangeValue = AXValueCreate(.cfRange, &range) {
+            AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+        }
+    }
+
+    private static func selectAllAndDelete(in element: AXUIElement, toPid pid: pid_t, useHIDTap: Bool) {
+        let current = string(element, kAXValueAttribute) ?? ""
+        var range = CFRange(location: 0, length: (current as NSString).length)
+        if let rangeValue = AXValueCreate(.cfRange, &range) {
+            AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, rangeValue)
+        }
+        postVirtualKey(51, toPid: pid, useHIDTap: useHIDTap)
+    }
+
+    private static func beginReply(appName: String, matchingTexts: [String]) -> Bool {
+        isPerformingBannerAction = true
+        defer { isPerformingBannerAction = false }
+
+        let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
+        NotificationBannerDismisser.restoreWindowsOnscreen()
+
+        guard let resolved = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) else {
+            if wasOffscreen { NotificationBannerDismisser.parkWindowsOffscreen() }
+            return false
+        }
+
+        let located = ensureInputArea(
+            in: resolved,
+            appName: appName,
+            matchingTexts: matchingTexts,
+            maxAttempts: 8,
+            pollInterval: 0.025
+        )
+        let targetWindow = located?.snapshot.window ?? resolved.window
+        if wasOffscreen {
+            NotificationBannerDismisser.hideWindow(targetWindow)
+        }
+        return located != nil
+    }
+
+    private static func cancelReply(appName: String, matchingTexts: [String]) {
+        isPerformingBannerAction = true
+        defer { isPerformingBannerAction = false }
+
+        let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
+        guard let resolved = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) else {
+            return
+        }
+        if wasOffscreen {
+            NotificationBannerDismisser.restoreWindowsOnscreen()
+        }
+        _ = collapseIfExpanded(resolved.element)
+        if wasOffscreen {
+            NotificationBannerDismisser.hideWindow(resolved.window)
+        }
+    }
+
+    private static func sendReply(
+        _ text: String,
+        appName: String,
+        matchingTexts: [String]
+    ) -> Bool {
+        isPerformingBannerAction = true
+        defer { isPerformingBannerAction = false }
+
+        let wasOffscreen = NotificationBannerDismisser.hasAnyOffscreenWindow()
+        NotificationBannerDismisser.restoreWindowsOnscreen()
+        defer {
+            if wasOffscreen {
+                NotificationBannerDismisser.parkWindowsOffscreen()
             }
         }
 
-        guard let targetArea = inputArea else {
+        guard var current = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) else {
+            IslandLogger.system.error("sendReply failed: live banner is no longer available")
+            return false
+        }
+
+        // Collapse and re-trigger Reply after Island resigned key focus so Notification Center
+        // natively acquires SkyLight keyboard focus on its AXTextArea.
+        if findInputElement(in: current.element) != nil || findButton(in: current.element, matching: hideDetailsKeywords) != nil {
+            _ = collapseIfExpanded(current.element)
+            Thread.sleep(forTimeInterval: 0.04)
+            if let refreshed = preferredMatchingBanner(appName: appName, targetTexts: matchingTexts) {
+                current = refreshed
+            }
+        }
+
+        guard let (resolved, targetArea) = ensureInputArea(
+            in: current,
+            appName: appName,
+            matchingTexts: matchingTexts,
+            maxAttempts: 12,
+            pollInterval: 0.03
+        ) else {
             IslandLogger.system.error("sendReply failed: could not locate input area in banner")
             return false
         }
 
+        guard let ncApp = notificationCenterApp() else {
+            IslandLogger.system.error("sendReply failed: Notification Center process unavailable")
+            return false
+        }
+        let ncPID = ncApp.processIdentifier
+
         AXUIElementSetAttributeValue(targetArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        let setResult = AXUIElementSetAttributeValue(targetArea, kAXValueAttribute as CFString, text as CFTypeRef)
-        guard setResult == .success else {
-            IslandLogger.system.error("sendReply failed: could not set kAXValueAttribute (error: \(setResult.rawValue, privacy: .public))")
+        Thread.sleep(forTimeInterval: 0.025)
+
+        if !(string(targetArea, kAXValueAttribute) ?? "").isEmpty {
+            selectAllAndDelete(in: targetArea, toPid: ncPID, useHIDTap: true)
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
+        postUnicodeString(text, toPid: ncPID, useHIDTap: true)
+        Thread.sleep(forTimeInterval: 0.035)
+
+        if (string(targetArea, kAXValueAttribute) ?? "") != text {
+            AXUIElementSetAttributeValue(targetArea, kAXValueAttribute as CFString, "" as CFTypeRef)
+            Thread.sleep(forTimeInterval: 0.015)
+            postUnicodeString(text, toPid: ncPID, useHIDTap: false)
+            Thread.sleep(forTimeInterval: 0.035)
+        }
+
+        if (string(targetArea, kAXValueAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = AXUIElementSetAttributeValue(targetArea, kAXValueAttribute as CFString, text as CFTypeRef)
+            if (string(targetArea, kAXValueAttribute) ?? "") != text {
+                _ = AXUIElementSetAttributeValue(targetArea, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+            }
+            setCaretToEnd(of: targetArea, length: (text as NSString).length)
+            postVirtualKey(49, toPid: ncPID, useHIDTap: true) // Space
+            postVirtualKey(51, toPid: ncPID, useHIDTap: true) // Delete
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+
+        let currentValue = (string(targetArea, kAXValueAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !currentValue.isEmpty else {
+            IslandLogger.system.error("sendReply failed: text area remained empty after input injection")
             return false
         }
 
-        if let submitButton = findButton(in: bannerElement, matching: sendKeywords)
-            ?? findButton(in: bannerElement, matching: replyKeywords) {
-            for _ in 0..<5 where !isElementEnabled(submitButton) {
+        func currentSubmitButton() -> AXUIElement? {
+            findButton(in: resolved.element, matching: sendKeywords)
+                ?? findButton(in: resolved.element, matching: replyKeywords)
+        }
+
+        if var submitButton = currentSubmitButton() {
+            for _ in 0..<10 where !isElementEnabled(submitButton) {
                 Thread.sleep(forTimeInterval: 0.03)
+                if let refreshedButton = currentSubmitButton() {
+                    submitButton = refreshedButton
+                }
             }
-            if isElementEnabled(submitButton), press(submitButton) {
-                return true
+            let enabled = isElementEnabled(submitButton)
+            if press(submitButton) {
+                Thread.sleep(forTimeInterval: 0.08)
+                if enabled || string(resolved.element, kAXRoleAttribute) == nil || findInputElement(in: resolved.element) == nil {
+                    return true
+                }
             }
         }
 
-        if performAction(on: bannerElement, matching: sendKeywords) {
+        if performAction(on: resolved.element, matching: sendKeywords)
+            || performAction(on: resolved.element, matching: replyKeywords) {
+            Thread.sleep(forTimeInterval: 0.08)
+            return true
+        }
+
+        postVirtualKey(36, toPid: ncPID, useHIDTap: true) // Return key fallback
+        Thread.sleep(forTimeInterval: 0.08)
+        if string(resolved.element, kAXRoleAttribute) == nil || findInputElement(in: resolved.element) == nil {
             return true
         }
 

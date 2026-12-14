@@ -3,48 +3,41 @@ import Foundation
 public struct TeamsNotificationParser: AppNotificationParser {
     public static let appName = "Microsoft Teams"
     public var appName: String { Self.appName }
-    private static let appAliases = ["microsoft teams", "teams"]
-    private static let callMarkers = ["is calling", "incoming call", "calling you", "calling…", "calling..."]
-    private static let callButtonMarkers = ["accept", "decline", "answer", "reject"]
+    public let bundleIdentifiers: Set<String> = ["com.microsoft.teams2", "com.microsoft.teams"]
 
     public init() {}
 
-    public func parse(_ banner: RawBanner) -> IslandNotification? {
-        guard let alias = Self.appAliases.first(where: { BannerTextCleaner.mentionsApp(banner, appName: $0) }) else {
+    public func parse(_ record: DatabaseNotificationRecord) -> IslandNotification? {
+        let title = BannerTextCleaner.trim(record.title ?? "")
+        let subtitle = BannerTextCleaner.trim(record.subtitle ?? "")
+        let body = BannerTextCleaner.trim(record.body ?? "")
+
+        let hasJoinWithoutReply = !record.canReply
+            && record.categoryActions.contains { $0.title.caseInsensitiveCompare("Join") == .orderedSame }
+        if hasJoinWithoutReply && body.isEmpty {
             return nil
         }
-        let content = BannerTextCleaner.contentTexts(of: banner, appName: alias)
-            .filter { $0.caseInsensitiveCompare(appName) != .orderedSame }
-        guard let first = content.first else { return nil }
 
-        let joined = content.joined(separator: " ").lowercased()
-        let hasCallButtons = banner.buttons.contains { button in
-            Self.callButtonMarkers.contains { button.title.lowercased().contains($0) }
-        }
-        let isCall = hasCallButtons || Self.callMarkers.contains { joined.contains($0) }
+        let sender = !title.isEmpty ? title : subtitle
+        guard !sender.isEmpty else { return nil }
 
-        if isCall {
-            let caller = Self.callerName(from: first)
-            return IslandNotification(appName: appName, kind: .incomingCall, sender: caller, channel: nil, body: "Incoming call", canReply: false)
+        let channel = (!subtitle.isEmpty && subtitle.caseInsensitiveCompare(sender) != .orderedSame) ? subtitle : nil
+        let threadKey: String?
+        if let nativeThread = record.threadIdentifier.map(BannerTextCleaner.trim), !nativeThread.isEmpty {
+            threadKey = "teams|\(nativeThread)"
+        } else {
+            threadKey = IslandNotification.messageThreadKey(appName: appName, sender: sender, channel: channel)
         }
-        let body = content.count > 1 ? content[content.count - 1] : ""
+
         return IslandNotification(
             appName: appName,
+            bundleID: record.bundleID,
             kind: .message,
-            sender: first,
-            channel: nil,
+            sender: sender,
+            channel: channel,
             body: body,
-            canReply: banner.canReply,
-            threadKey: IslandNotification.messageThreadKey(appName: appName, sender: first, channel: nil)
+            canReply: record.canReply,
+            threadKey: threadKey
         )
-    }
-
-    private static func callerName(from text: String) -> String {
-        for marker in [" is calling", " calling"] {
-            if let range = text.range(of: marker, options: .caseInsensitive) {
-                return String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return text
     }
 }

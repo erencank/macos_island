@@ -124,7 +124,7 @@ public final class NotchWindowController {
             .store(in: &cancellables)
 
         coordinator.$isTextInputActive
-            .receive(on: RunLoop.main)
+            .removeDuplicates()
             .sink { [weak self] isActive in
                 guard let self, let panel = self.panel else { return }
                 panel.allowsKeyFocus = isActive
