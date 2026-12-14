@@ -11,10 +11,18 @@ public final class AccessibilityManager: ObservableObject {
     @Published public var isShowingPermissionPopover: Bool = false
 
     private var pollTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
 
     private init() {
         refreshTrustStatus()
-        startPollingTrustStatus()
+        updatePollingTimer()
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshTrustStatus()
+            }
+            .store(in: &cancellables)
     }
 
     public func refreshTrustStatus() {
@@ -26,6 +34,7 @@ public final class AccessibilityManager: ObservableObject {
                 isShowingPermissionPopover = false
             }
         }
+        updatePollingTimer()
     }
 
     /// Triggers the macOS Accessibility prompt and deep-links to System Settings > Privacy & Security > Accessibility
@@ -34,6 +43,7 @@ public final class AccessibilityManager: ObservableObject {
         let options = [promptKey: kCFBooleanTrue!] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
         self.isTrusted = trusted
+        updatePollingTimer()
 
         if !trusted {
             if let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -42,10 +52,15 @@ public final class AccessibilityManager: ObservableObject {
         }
     }
 
-    private func startPollingTrustStatus() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshTrustStatus()
+    private func updatePollingTimer() {
+        if isTrusted {
+            pollTimer?.invalidate()
+            pollTimer = nil
+        } else if pollTimer == nil {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshTrustStatus()
+                }
             }
         }
     }

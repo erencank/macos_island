@@ -10,12 +10,20 @@ public final class FullDiskAccessManager: ObservableObject {
     @Published public private(set) var isGranted: Bool = false
 
     private var pollTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
     private let databaseURL: URL
 
     public init(databaseURL: URL = FullDiskAccessManager.notificationDatabaseURL()) {
         self.databaseURL = databaseURL
         refreshStatus()
-        startPollingStatus()
+        updatePollingTimer()
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshStatus()
+            }
+            .store(in: &cancellables)
     }
 
     public nonisolated static func notificationDatabaseURL() -> URL {
@@ -58,6 +66,7 @@ public final class FullDiskAccessManager: ObservableObject {
             isGranted = granted
             IslandLogger.permissions.info("Full Disk Access status changed: \(granted, privacy: .public)")
         }
+        updatePollingTimer()
     }
 
     public func openFullDiskAccessSettings() {
@@ -66,10 +75,15 @@ public final class FullDiskAccessManager: ObservableObject {
         }
     }
 
-    private func startPollingStatus() {
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshStatus()
+    private func updatePollingTimer() {
+        if isGranted {
+            pollTimer?.invalidate()
+            pollTimer = nil
+        } else if pollTimer == nil {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshStatus()
+                }
             }
         }
     }

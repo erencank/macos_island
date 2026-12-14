@@ -8,6 +8,7 @@ typedef void (*MRMediaRemoteGetNowPlayingInfoFn)(dispatch_queue_t queue, void (^
 typedef void (*MRMediaRemoteGetNowPlayingApplicationIsPlayingFn)(dispatch_queue_t queue, void (^handler)(Boolean isPlaying));
 typedef Boolean (*MRMediaRemoteSendCommandFn)(int command, id userInfo);
 typedef void (*MRMediaRemoteSetElapsedTimeFn)(double elapsedTime);
+typedef void (*MRMediaRemoteRegisterForNowPlayingNotificationsFn)(dispatch_queue_t queue);
 
 @interface NSObject (IslandBluetoothBatteryPrivate)
 - (uint8_t)batteryPercentSingle;
@@ -117,6 +118,123 @@ int island_mr_seek_to(double seconds) {
     return 1;
 }
 
+static uint64_t island_fnv1a_hash(NSData *data) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger len = data.length;
+    uint64_t hash = 14695981039346656037ULL;
+    for (NSUInteger i = 0; i < len; i++) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static NSString *island_build_now_playing_json(
+    NSDictionary *nowPlayingInfo,
+    BOOL playingState,
+    BOOL deduplicateArtwork,
+    NSUInteger *lastArtworkLength,
+    uint64_t *lastArtworkHash,
+    NSString * __strong *lastArtworkTitle
+) {
+    if (!nowPlayingInfo || nowPlayingInfo.count == 0) {
+        if (lastArtworkLength) *lastArtworkLength = 0;
+        if (lastArtworkHash) *lastArtworkHash = 0;
+        if (lastArtworkTitle) *lastArtworkTitle = nil;
+        return @"{}";
+    }
+
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSString *title = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoTitle"];
+    NSString *artist = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoArtist"];
+    NSString *album = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoAlbum"];
+    NSNumber *duration = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoDuration"];
+    NSNumber *elapsed = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoElapsedTime"];
+    NSNumber *rate = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
+    NSDate *timestampDate = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
+    NSData *artworkData = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
+
+    if (title) out[@"title"] = title;
+    if (artist) out[@"artist"] = artist;
+    if (album) out[@"album"] = album;
+    if (duration) out[@"duration"] = duration;
+
+    BOOL isPlaying = playingState || (rate != nil && [rate doubleValue] > 0.01);
+    out[@"isPlaying"] = @(isPlaying);
+
+    double baseElapsed = elapsed ? [elapsed doubleValue] : 0.0;
+    double playbackRate = rate ? [rate doubleValue] : (isPlaying ? 1.0 : 0.0);
+    NSDate *nowDate = [NSDate date];
+    if (isPlaying && timestampDate && [timestampDate isKindOfClass:[NSDate class]]) {
+        NSTimeInterval delta = [nowDate timeIntervalSinceDate:timestampDate];
+        if (delta > 0 && delta < 36000) {
+            baseElapsed += delta * (playbackRate > 0.01 ? playbackRate : 1.0);
+        }
+    }
+    out[@"elapsedTime"] = @(baseElapsed);
+    out[@"playbackRate"] = @(playbackRate);
+    out[@"timestamp"] = @([nowDate timeIntervalSince1970]);
+    out[@"appName"] = @"Now Playing";
+
+    if (artworkData && [artworkData isKindOfClass:[NSData class]] && artworkData.length > 0 && artworkData.length < 4 * 1024 * 1024) {
+        if (deduplicateArtwork && lastArtworkLength && lastArtworkHash && lastArtworkTitle) {
+            uint64_t artHash = island_fnv1a_hash(artworkData);
+            BOOL sameTitle = (title == nil && *lastArtworkTitle == nil) || (title != nil && [*lastArtworkTitle isEqualToString:title]);
+            if (sameTitle && artworkData.length == *lastArtworkLength && artHash == *lastArtworkHash) {
+                out[@"artworkUnchanged"] = @YES;
+            } else {
+                out[@"artworkBase64"] = [artworkData base64EncodedStringWithOptions:0];
+                *lastArtworkLength = artworkData.length;
+                *lastArtworkHash = artHash;
+                *lastArtworkTitle = [title copy];
+            }
+        } else {
+            out[@"artworkBase64"] = [artworkData base64EncodedStringWithOptions:0];
+        }
+    } else if (deduplicateArtwork && lastArtworkLength && lastArtworkHash && lastArtworkTitle) {
+        BOOL sameTitle = (title != nil && *lastArtworkTitle != nil && [*lastArtworkTitle isEqualToString:title]);
+        if (!sameTitle) {
+            *lastArtworkLength = 0;
+            *lastArtworkHash = 0;
+            *lastArtworkTitle = nil;
+        }
+    }
+
+    NSError *err = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&err];
+    if (jsonData && !err) {
+        return [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] ?: @"{}";
+    }
+    return @"{}";
+}
+
+static void island_fetch_now_playing_sync(
+    MRMediaRemoteGetNowPlayingInfoFn getInfo,
+    MRMediaRemoteGetNowPlayingApplicationIsPlayingFn getPlaying,
+    NSDictionary * __strong *outInfo,
+    BOOL *outPlaying
+) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSDictionary *nowPlayingInfo = nil;
+    __block Boolean playingState = false;
+
+    dispatch_queue_t bgQueue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+
+    getPlaying(bgQueue, ^(Boolean isPlaying) {
+        playingState = isPlaying;
+        getInfo(bgQueue, ^(NSDictionary *info) {
+            nowPlayingInfo = [info copy];
+            dispatch_semaphore_signal(sem);
+        });
+    });
+
+    dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC));
+    dispatch_semaphore_wait(sem, timeout);
+
+    if (outInfo) *outInfo = nowPlayingInfo;
+    if (outPlaying) *outPlaying = playingState ? YES : NO;
+}
+
 void island_mr_query_now_playing_json(void) {
     @autoreleasepool {
         void *handle = loadMediaRemote();
@@ -135,71 +253,190 @@ void island_mr_query_now_playing_json(void) {
             return;
         }
 
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block NSDictionary *nowPlayingInfo = nil;
-        __block Boolean playingState = false;
+        NSDictionary *nowPlayingInfo = nil;
+        BOOL playingState = NO;
+        island_fetch_now_playing_sync(getInfo, getPlaying, &nowPlayingInfo, &playingState);
 
-        dispatch_queue_t bgQueue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+        NSString *jsonStr = island_build_now_playing_json(nowPlayingInfo, playingState, NO, NULL, NULL, NULL);
+        printf("%s\n", [jsonStr UTF8String]);
+        fflush(stdout);
+    }
+}
 
-        getPlaying(bgQueue, ^(Boolean isPlaying) {
-            playingState = isPlaying;
-            getInfo(bgQueue, ^(NSDictionary *info) {
-                nowPlayingInfo = [info copy];
-                dispatch_semaphore_signal(sem);
-            });
-        });
-
-        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC));
-        dispatch_semaphore_wait(sem, timeout);
-
-        if (!nowPlayingInfo || nowPlayingInfo.count == 0) {
+void island_mr_stream_now_playing_json(void) {
+    @autoreleasepool {
+        void *handle = loadMediaRemote();
+        if (!handle) {
             printf("{}\n");
             fflush(stdout);
             return;
         }
 
-        NSMutableDictionary *out = [NSMutableDictionary dictionary];
-        NSString *title = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoTitle"];
-        NSString *artist = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoArtist"];
-        NSString *album = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoAlbum"];
-        NSNumber *duration = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoDuration"];
-        NSNumber *elapsed = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoElapsedTime"];
-        NSNumber *rate = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
-        NSDate *timestampDate = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
-        NSData *artworkData = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
+        MRMediaRemoteGetNowPlayingInfoFn getInfo = (MRMediaRemoteGetNowPlayingInfoFn)dlsym(handle, "MRMediaRemoteGetNowPlayingInfo");
+        MRMediaRemoteGetNowPlayingApplicationIsPlayingFn getPlaying = (MRMediaRemoteGetNowPlayingApplicationIsPlayingFn)dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+        MRMediaRemoteRegisterForNowPlayingNotificationsFn registerNotifications = (MRMediaRemoteRegisterForNowPlayingNotificationsFn)dlsym(handle, "MRMediaRemoteRegisterForNowPlayingNotifications");
 
-        if (title) out[@"title"] = title;
-        if (artist) out[@"artist"] = artist;
-        if (album) out[@"album"] = album;
-        if (duration) out[@"duration"] = duration;
-
-        BOOL isPlaying = playingState || (rate != nil && [rate doubleValue] > 0.01);
-        out[@"isPlaying"] = @(isPlaying);
-
-        double baseElapsed = elapsed ? [elapsed doubleValue] : 0.0;
-        double playbackRate = rate ? [rate doubleValue] : (isPlaying ? 1.0 : 0.0);
-        if (isPlaying && timestampDate && [timestampDate isKindOfClass:[NSDate class]]) {
-            NSTimeInterval delta = [[NSDate date] timeIntervalSinceDate:timestampDate];
-            if (delta > 0 && delta < 36000) {
-                baseElapsed += delta * (playbackRate > 0.01 ? playbackRate : 1.0);
-            }
-        }
-        out[@"elapsedTime"] = @(baseElapsed);
-        out[@"appName"] = @"Now Playing";
-
-        if (artworkData && [artworkData isKindOfClass:[NSData class]] && artworkData.length > 0 && artworkData.length < 4 * 1024 * 1024) {
-            out[@"artworkBase64"] = [artworkData base64EncodedStringWithOptions:0];
-        }
-
-        NSError *err = nil;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:out options:0 error:&err];
-        if (jsonData && !err) {
-            NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-            printf("%s\n", [jsonStr UTF8String]);
-        } else {
+        if (!getInfo || !getPlaying) {
             printf("{}\n");
+            fflush(stdout);
+            return;
         }
-        fflush(stdout);
+
+        // Exit promptly if stdin closes (parent terminated or called stop())
+        dispatch_source_t stdinSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_READ,
+            STDIN_FILENO,
+            0,
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0)
+        );
+        dispatch_source_set_event_handler(stdinSource, ^{
+            char buf[64];
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n <= 0) {
+                _exit(0);
+            }
+        });
+        dispatch_source_set_cancel_handler(stdinSource, ^{
+            _exit(0);
+        });
+        dispatch_resume(stdinSource);
+
+        // Belt-and-suspenders parent-exit guard
+        dispatch_source_t ppidTimer = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER,
+            0,
+            0,
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0)
+        );
+        dispatch_source_set_timer(ppidTimer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(ppidTimer, ^{
+            if (getppid() == 1) {
+                _exit(0);
+            }
+        });
+        dispatch_resume(ppidTimer);
+
+        dispatch_queue_t emitQueue = dispatch_queue_create("com.island.mr-stream-emit", DISPATCH_QUEUE_SERIAL);
+        __block NSUInteger lastArtworkLength = 0;
+        __block uint64_t lastArtworkHash = 0;
+        __block NSString *lastArtworkTitle = nil;
+        __block NSString *lastPendingTitle = nil;
+        __block uint64_t artworkRetryGeneration = 0;
+        __block BOOL emitPending = NO;
+
+        typedef NS_ENUM(NSInteger, IslandEmitMode) {
+            IslandEmitModeNormal = 0,
+            IslandEmitModeDeferredCheck = 1,
+            IslandEmitModeLateArtworkOnly = 2
+        };
+
+        __block void (^emitSnapshot)(IslandEmitMode mode) = nil;
+        __block __weak void (^weakEmitSnapshot)(IslandEmitMode mode) = nil;
+        emitSnapshot = ^(IslandEmitMode mode) {
+            @autoreleasepool {
+                NSDictionary *nowPlayingInfo = nil;
+                BOOL playingState = NO;
+                island_fetch_now_playing_sync(getInfo, getPlaying, &nowPlayingInfo, &playingState);
+
+                NSString *title = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoTitle"];
+                NSData *artworkData = nowPlayingInfo[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
+                BOOL hasTitle = (title != nil && title.length > 0);
+                BOOL hasArtwork = (artworkData != nil && [artworkData isKindOfClass:[NSData class]] && artworkData.length > 0);
+
+                if (mode == IslandEmitModeLateArtworkOnly && (!hasTitle || !hasArtwork)) {
+                    return;
+                }
+
+                if (mode == IslandEmitModeNormal && hasTitle && !hasArtwork && ![title isEqualToString:lastPendingTitle]) {
+                    lastPendingTitle = [title copy];
+                    artworkRetryGeneration++;
+                    uint64_t gen = artworkRetryGeneration;
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                        emitQueue,
+                        ^{
+                            void (^strongEmit)(IslandEmitMode) = weakEmitSnapshot;
+                            if (strongEmit && artworkRetryGeneration == gen) {
+                                strongEmit(IslandEmitModeDeferredCheck);
+                            }
+                        }
+                    );
+                    return;
+                }
+
+                NSString *jsonStr = island_build_now_playing_json(
+                    nowPlayingInfo,
+                    playingState,
+                    YES,
+                    &lastArtworkLength,
+                    &lastArtworkHash,
+                    &lastArtworkTitle
+                );
+                printf("%s\n", [jsonStr UTF8String]);
+                fflush(stdout);
+
+                if (!hasTitle || hasArtwork) {
+                    artworkRetryGeneration++;
+                    lastPendingTitle = hasTitle ? [title copy] : nil;
+                } else if (mode == IslandEmitModeDeferredCheck) {
+                    uint64_t gen = artworkRetryGeneration;
+                    NSArray<NSNumber *> *lateDelaysMs = @[@300, @800];
+                    for (NSNumber *delayMs in lateDelaysMs) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)([delayMs longLongValue] * NSEC_PER_MSEC)),
+                            emitQueue,
+                            ^{
+                                void (^strongEmit)(IslandEmitMode) = weakEmitSnapshot;
+                                if (strongEmit && artworkRetryGeneration == gen && lastArtworkLength == 0) {
+                                    strongEmit(IslandEmitModeLateArtworkOnly);
+                                }
+                            }
+                        );
+                    }
+                }
+            }
+        };
+        weakEmitSnapshot = emitSnapshot;
+
+        void (^scheduleCoalescedEmit)(void) = ^{
+            dispatch_async(emitQueue, ^{
+                if (emitPending) return;
+                emitPending = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_MSEC)), emitQueue, ^{
+                    emitPending = NO;
+                    emitSnapshot(IslandEmitModeNormal);
+                });
+            });
+        };
+
+        NSArray<NSString *> *notificationNames = @[
+            @"kMRMediaRemoteNowPlayingInfoDidChangeNotification",
+            @"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification",
+            @"kMRMediaRemoteNowPlayingApplicationDidChangeNotification",
+            @"kMRMediaRemoteNowPlayingPlaybackQueueDidChangeNotification",
+            @"MRMediaRemoteNowPlayingInfoDidChangeNotification",
+            @"MRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification"
+        ];
+
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        for (NSString *name in notificationNames) {
+            [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
+                (void)note;
+                scheduleCoalescedEmit();
+            }];
+        }
+
+        if (registerNotifications) {
+            registerNotifications(dispatch_get_main_queue());
+        }
+
+        // Emit initial snapshot immediately
+        dispatch_async(emitQueue, ^{
+            emitSnapshot(IslandEmitModeNormal);
+        });
+
+        [[NSRunLoop currentRunLoop] addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
+        [[NSRunLoop currentRunLoop] run];
     }
 }
 

@@ -9,6 +9,24 @@ public final class NotificationDatabaseMonitor {
         let categoryID: String
     }
 
+    private struct FileStamp: Equatable {
+        let inode: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+
+        static func capture(path: String) -> FileStamp? {
+            var st = stat()
+            guard Darwin.lstat(path, &st) == 0 else { return nil }
+            return FileStamp(
+                inode: UInt64(st.st_ino),
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                size: st.st_size
+            )
+        }
+    }
+
     public var onRecordsReceived: (([DatabaseNotificationRecord]) -> Void)?
 
     private let databaseURL: URL
@@ -22,6 +40,11 @@ public final class NotificationDatabaseMonitor {
     private var walFD: Int32 = -1
     private var debounceWorkItem: DispatchWorkItem?
     private var fallbackTimer: DispatchSourceTimer?
+    private var lastDBStamp: FileStamp?
+    private var lastWALStamp: FileStamp?
+    private var lastSeenRecID: Int64 = 0
+    private var lastKnownRowCount: Int64 = 0
+    internal var openConnectionCountForTesting: Int = 0
 
     public init(databaseURL: URL = FullDiskAccessManager.notificationDatabaseURL()) {
         self.databaseURL = databaseURL
@@ -158,6 +181,7 @@ public final class NotificationDatabaseMonitor {
             if let db { sqlite3_close(db) }
             return nil
         }
+        openConnectionCountForTesting += 1
         sqlite3_busy_timeout(db, 200)
         return db
     }
@@ -170,6 +194,11 @@ public final class NotificationDatabaseMonitor {
     }
 
     private func initializeWatermarkAndCategoriesLocked() {
+        lastDBStamp = FileStamp.capture(path: databaseURL.path)
+        lastWALStamp = FileStamp.capture(path: databaseURL.path + "-wal")
+        lastSeenRecID = 0
+        lastKnownRowCount = 0
+
         guard let db = openReadOnlyConnection() else { return }
         defer { sqlite3_close(db) }
 
@@ -184,6 +213,8 @@ public final class NotificationDatabaseMonitor {
                 let uuidData = columnData(stmt, index: 1)
                 let deliveredRaw = sqlite3_column_double(stmt, 2)
                 seenKeys.insert(recordKey(recID: recID, uuidData: uuidData, deliveredDate: deliveredRaw))
+                lastSeenRecID = max(lastSeenRecID, recID)
+                lastKnownRowCount += 1
             }
             sqlite3_finalize(stmt)
         }
@@ -197,10 +228,33 @@ public final class NotificationDatabaseMonitor {
             categoryCache = loadCategories(from: db)
         }
 
+        var rowCount: Int64 = 0
+        var maxRecID: Int64 = 0
+        var metaStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*), IFNULL(MAX(rec_id), 0) FROM record;", -1, &metaStmt, nil) == SQLITE_OK,
+           let metaStmt {
+            if sqlite3_step(metaStmt) == SQLITE_ROW {
+                rowCount = sqlite3_column_int64(metaStmt, 0)
+                maxRecID = sqlite3_column_int64(metaStmt, 1)
+            }
+            sqlite3_finalize(metaStmt)
+        }
+
+        if rowCount == 0 {
+            lastSeenRecID = 0
+            lastKnownRowCount = 0
+            return []
+        }
+
+        if maxRecID < lastSeenRecID || rowCount < lastKnownRowCount {
+            lastSeenRecID = 0
+        }
+
         let sql = """
             SELECT r.rec_id, r.uuid, a.identifier, r.delivered_date, r.data
             FROM record r
             JOIN app a ON r.app_id = a.app_id
+            WHERE r.rec_id > ?
             ORDER BY r.delivered_date ASC, r.rec_id ASC;
             """
         var stmt: OpaquePointer?
@@ -208,12 +262,14 @@ public final class NotificationDatabaseMonitor {
             return []
         }
         defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, lastSeenRecID)
 
         var results: [DatabaseNotificationRecord] = []
         var reloadedCategories = false
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             let recID = sqlite3_column_int64(stmt, 0)
+            lastSeenRecID = max(lastSeenRecID, recID)
             let uuidData = columnData(stmt, index: 1)
             let appIdentifier = columnString(stmt, index: 2) ?? ""
             let deliveredRaw = sqlite3_column_double(stmt, 3)
@@ -268,6 +324,7 @@ public final class NotificationDatabaseMonitor {
             results.append(record)
         }
 
+        lastKnownRowCount = rowCount
         return results
     }
 
@@ -389,7 +446,7 @@ public final class NotificationDatabaseMonitor {
 
     private func startFallbackTimerLocked() {
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             guard let self, self.isRunning else { return }
             self.attachWalWatcherIfNeededLocked()
@@ -411,7 +468,23 @@ public final class NotificationDatabaseMonitor {
         stateQueue.asyncAfter(deadline: .now() + 0.08, execute: item)
     }
 
+    internal func pollIfFilesChangedForTesting() {
+        stateQueue.sync {
+            emitNewRecordsLocked()
+        }
+    }
+
     private func emitNewRecordsLocked() {
+        let currentDBStamp = FileStamp.capture(path: databaseURL.path)
+        let currentWALStamp = FileStamp.capture(path: databaseURL.path + "-wal")
+        if lastDBStamp != nil,
+           currentDBStamp == lastDBStamp,
+           currentWALStamp == lastWALStamp {
+            return
+        }
+        lastDBStamp = currentDBStamp
+        lastWALStamp = currentWALStamp
+
         let records = fetchNewRecordsLocked()
         guard !records.isEmpty else { return }
         let callback = onRecordsReceived

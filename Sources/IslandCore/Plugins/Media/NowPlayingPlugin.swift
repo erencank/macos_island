@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import SwiftUI
@@ -113,54 +114,53 @@ public struct AudioWaveformView: View {
         }
     }
 
-    private var springResponse: Double {
+    private var stepDuration: Double {
         switch intensity {
-        case .calm: return 0.60
-        case .medium: return 0.46
-        case .intense: return 0.28
-        }
-    }
-
-    private var dampingFraction: Double {
-        switch intensity {
-        case .calm: return 0.95
-        case .medium: return 0.88
-        case .intense: return 0.72
+        case .calm: return 0.52
+        case .medium: return 0.38
+        case .intense: return 0.24
         }
     }
 
     public var body: some View {
         let activePhases = phases
-        let response = springResponse
-        let damping = dampingFraction
+        let durationPerStep = stepDuration
 
-        Group {
-            if isPlaying {
-                HStack(alignment: .center, spacing: 2.5) {
-                    ForEach(0..<barCount, id: \.self) { index in
-                        PhaseAnimator(activePhases[index]) { height in
-                            Capsule(style: .continuous)
-                                .fill(tintColor)
-                                .frame(width: 2.3, height: height)
-                        } animation: { _ in
-                            .spring(response: response * barSpeeds[index], dampingFraction: damping)
-                        }
-                        .id("\(intensity.rawValue)-\(index)")
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isPlaying)) { context in
+            Canvas { ctx, size in
+                let barWidth: CGFloat = 2.3
+                let spacing: CGFloat = 2.5
+                let now = context.date.timeIntervalSinceReferenceDate
+                let fillColor = isPlaying ? tintColor : tintColor.opacity(0.6)
+
+                for index in 0..<barCount {
+                    let barHeight: CGFloat
+                    if isPlaying {
+                        let barPhases = activePhases[index]
+                        let count = barPhases.count
+                        let cycleDuration = Double(count) * durationPerStep * barSpeeds[index]
+                        let progress = (now.truncatingRemainder(dividingBy: cycleDuration)) / cycleDuration
+                        let scaled = (progress < 0 ? progress + 1.0 : progress) * Double(count)
+                        let idx0 = Int(scaled) % count
+                        let idx1 = (idx0 + 1) % count
+                        let frac = scaled - floor(scaled)
+                        let smooth = frac * frac * (3.0 - 2.0 * frac)
+                        barHeight = barPhases[idx0] + (barPhases[idx1] - barPhases[idx0]) * CGFloat(smooth)
+                    } else {
+                        barHeight = 3.5
                     }
-                }
-                .id(intensity)
-            } else {
-                HStack(alignment: .center, spacing: 2.5) {
-                    ForEach(0..<barCount, id: \.self) { _ in
-                        Capsule(style: .continuous)
-                            .fill(tintColor.opacity(0.6))
-                            .frame(width: 2.3, height: 3.5)
-                    }
+
+                    let x = CGFloat(index) * (barWidth + spacing)
+                    let y = (size.height - barHeight) / 2.0
+                    let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
+                    ctx.fill(
+                        Path(roundedRect: rect, cornerRadius: barWidth / 2.0),
+                        with: .color(fillColor)
+                    )
                 }
             }
         }
-        .frame(height: 16)
-        .animation(.spring(response: 0.32, dampingFraction: 0.8), value: isPlaying)
+        .frame(width: 21.5, height: 16)
     }
 }
 
@@ -178,25 +178,23 @@ public struct AlbumArtworkThumbnail: View {
     }
 
     public var body: some View {
-        Group {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    accentColor.opacity(0.65),
+                    accentColor.opacity(0.28)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: "music.note")
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundColor(.white.opacity(0.88))
+
             if let nsImage = image {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [
-                            accentColor.opacity(0.65),
-                            accentColor.opacity(0.28)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Image(systemName: "music.note")
-                        .font(.system(size: size * 0.42, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.88))
-                }
             }
         }
         .frame(width: size, height: size)
@@ -233,6 +231,8 @@ public struct NowPlayingExpandedCardView: View {
     @State private var pulseResetTask: Task<Void, Never>?
     @State private var hasAppeared: Bool = false
     @State private var lastHandledPulseID: UUID?
+    @State private var displayedTrack: NowPlayingTrack?
+    @State private var transitionDirection: TrackChangeDirection = .forward
 
     public init(
         mediaService: MediaRemoteStreamService,
@@ -247,14 +247,14 @@ public struct NowPlayingExpandedCardView: View {
     }
 
     public var body: some View {
-        let track = mediaService.currentTrack ?? NowPlayingTrack(
+        let track = displayedTrack ?? mediaService.currentTrack ?? NowPlayingTrack(
             title: "Not Playing",
             artist: "Play music in Spotify, Music, or your browser",
             duration: 180,
             elapsedTime: 0,
             isPlaying: false
         )
-        let direction = mediaService.latestTrackChange?.direction ?? .forward
+        let direction = transitionDirection
         let trackKey = track.trackIdentity
 
         VStack(spacing: 14) {
@@ -302,42 +302,14 @@ public struct NowPlayingExpandedCardView: View {
                 .id("expanded-waveform-\(waveformIntensity.rawValue)")
                 .padding(.trailing, 4)
             }
-            .animation(.spring(response: 0.34, dampingFraction: 0.80), value: trackKey)
 
-            // Middle Interactive Progress Scrubber Row
-            HStack(spacing: 10) {
-                Text(formatTimestamp(track.elapsedTime))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.52))
-                    .frame(width: 34, alignment: .leading)
-
-                GeometryReader { geo in
-                    let fraction = max(0.0, min(1.0, track.elapsedTime / max(1.0, track.duration)))
-                    ZStack(alignment: .leading) {
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.22))
-                            .frame(height: 5.5)
-
-                        Capsule(style: .continuous)
-                            .fill(scrubberFillStyle(for: track.dominantColor))
-                            .frame(width: max(6, geo.size.width * CGFloat(fraction)), height: 5.5)
-                    }
-                    .frame(maxHeight: .infinity, alignment: .center)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onEnded { value in
-                                let ratio = max(0.0, min(1.0, value.location.x / max(1, geo.size.width)))
-                                mediaService.seek(to: Double(ratio) * track.duration)
-                            }
-                    )
+            // Middle Interactive Progress Scrubber Row (ticks at 1 Hz only while expanded and playing)
+            if track.isPlaying {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    progressScrubberRow(track: track, elapsed: track.liveElapsedTime(at: context.date))
                 }
-                .frame(height: 14)
-
-                Text("-" + formatTimestamp(max(0, track.duration - track.elapsedTime)))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.52))
-                    .frame(width: 40, alignment: .trailing)
+            } else {
+                progressScrubberRow(track: track, elapsed: track.liveElapsedTime())
             }
 
             // Bottom Transport Controls Row
@@ -401,6 +373,8 @@ public struct NowPlayingExpandedCardView: View {
         }
         .padding(.top, 6)
         .onAppear {
+            displayedTrack = mediaService.currentTrack
+            transitionDirection = mediaService.latestTrackChange?.direction ?? .forward
             lastHandledPulseID = mediaService.latestNavigationPulse?.id
             Task { @MainActor in
                 hasAppeared = true
@@ -409,7 +383,31 @@ public struct NowPlayingExpandedCardView: View {
         .onReceive(mediaService.$latestNavigationPulse) { pulse in
             guard hasAppeared, let pulse, pulse.id != lastHandledPulseID else { return }
             lastHandledPulseID = pulse.id
+            transitionDirection = pulse.direction
             triggerNavigationPulse(pulse)
+        }
+        .onReceive(mediaService.currentTrackDidChange) { newTrack in
+            guard hasAppeared,
+                  let newTrack,
+                  let currentDisplayed = displayedTrack,
+                  newTrack.trackIdentity != currentDisplayed.trackIdentity else {
+                displayedTrack = newTrack
+                return
+            }
+
+            let targetDir = mediaService.latestTrackChange?.direction ?? .forward
+            if transitionDirection == targetDir {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                    displayedTrack = newTrack
+                }
+            } else {
+                transitionDirection = targetDir
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                        displayedTrack = mediaService.currentTrack ?? newTrack
+                    }
+                }
+            }
         }
         .onDisappear {
             pulseResetTask?.cancel()
@@ -417,6 +415,7 @@ public struct NowPlayingExpandedCardView: View {
             nudgeOffsetX = 0
             artworkPulseScale = 1.0
             highlightedDirection = nil
+            displayedTrack = nil
             hasAppeared = false
         }
     }
@@ -436,6 +435,44 @@ public struct NowPlayingExpandedCardView: View {
                 artworkPulseScale = 1.0
                 highlightedDirection = nil
             }
+        }
+    }
+
+    @ViewBuilder
+    private func progressScrubberRow(track: NowPlayingTrack, elapsed: TimeInterval) -> some View {
+        HStack(spacing: 10) {
+            Text(formatTimestamp(elapsed))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.52))
+                .frame(width: 34, alignment: .leading)
+
+            GeometryReader { geo in
+                let fraction = max(0.0, min(1.0, elapsed / max(1.0, track.duration)))
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.white.opacity(0.22))
+                        .frame(height: 5.5)
+
+                    Capsule(style: .continuous)
+                        .fill(scrubberFillStyle(for: track.dominantColor))
+                        .frame(width: max(6, geo.size.width * CGFloat(fraction)), height: 5.5)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onEnded { value in
+                            let ratio = max(0.0, min(1.0, value.location.x / max(1, geo.size.width)))
+                            mediaService.seek(to: Double(ratio) * track.duration)
+                        }
+                )
+            }
+            .frame(height: 14)
+
+            Text("-" + formatTimestamp(max(0, track.duration - elapsed)))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.52))
+                .frame(width: 40, alignment: .trailing)
         }
     }
 
@@ -518,6 +555,9 @@ public struct CompactNowPlayingLeadingView: View {
 
     @State private var glowOpacity: Double = 0.0
     @State private var glowScale: CGFloat = 0.8
+    @State private var displayedTrack: NowPlayingTrack?
+    @State private var transitionDirection: TrackChangeDirection = .forward
+    @State private var hasAppeared: Bool = false
 
     public init(
         mediaService: MediaRemoteStreamService,
@@ -530,8 +570,8 @@ public struct CompactNowPlayingLeadingView: View {
     }
 
     public var body: some View {
-        let track = mediaService.currentTrack
-        let direction = mediaService.latestTrackChange?.direction ?? .forward
+        let track = displayedTrack ?? mediaService.currentTrack
+        let direction = transitionDirection
         let trackKey = track?.trackIdentity ?? "empty"
 
         HStack(spacing: 8) {
@@ -582,10 +622,46 @@ public struct CompactNowPlayingLeadingView: View {
         .padding(.trailing, isShowingTrackInfo ? 4 : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.spring(response: 0.38, dampingFraction: 0.8), value: isShowingTrackInfo)
-        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: trackKey)
-        .onReceive(mediaService.$latestTrackChange) { change in
-            guard change != nil else { return }
+        .onAppear {
+            displayedTrack = mediaService.currentTrack
+            transitionDirection = mediaService.latestTrackChange?.direction ?? .forward
+            Task { @MainActor in
+                hasAppeared = true
+            }
+        }
+        .onReceive(mediaService.$latestNavigationPulse) { pulse in
+            guard hasAppeared, let pulse else { return }
+            transitionDirection = pulse.direction
+        }
+        .onReceive(mediaService.currentTrackDidChange) { newTrack in
+            guard hasAppeared,
+                  let newTrack,
+                  let currentDisplayed = displayedTrack,
+                  newTrack.trackIdentity != currentDisplayed.trackIdentity else {
+                displayedTrack = newTrack
+                return
+            }
+
+            let targetDir = mediaService.latestTrackChange?.direction ?? .forward
+            if transitionDirection == targetDir {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+                    displayedTrack = newTrack
+                }
+            } else {
+                transitionDirection = targetDir
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+                        displayedTrack = mediaService.currentTrack ?? newTrack
+                    }
+                }
+            }
+        }
+        .onReceive(mediaService.latestTrackChangeDidEmit) { _ in
             triggerGlow()
+        }
+        .onDisappear {
+            displayedTrack = nil
+            hasAppeared = false
         }
     }
 
@@ -660,10 +736,24 @@ public final class NowPlayingPlugin: ObservableObject, NotchPlugin {
     }
     @Published public private(set) var isShowingTrackInfo: Bool = false
 
+    private struct CoordinatorSyncSignature: Equatable {
+        let isVisible: Bool
+        let isPlaying: Bool
+        let trackIdentity: String
+        let artworkID: ObjectIdentifier?
+        let dominantColor: Color
+        let isShowingTrackInfo: Bool
+        let themeStyle: NowPlayingThemeStyle
+        let disableCompactWaveform: Bool
+        let auxiliaryAction: NowPlayingAuxiliaryAction
+        let waveformIntensity: WaveformIntensity
+    }
+
     public let mediaService = MediaRemoteStreamService()
     private weak var coordinator: NotchStateCoordinator?
     private var cancellables = Set<AnyCancellable>()
     private var trackInfoDismissTask: Task<Void, Never>?
+    private var lastSyncedSignature: CoordinatorSyncSignature?
 
     public init() {
         let saved = UserDefaults.standard.object(forKey: "island.plugin.\(id).enabled") as? Bool ?? true
@@ -687,18 +777,18 @@ public final class NowPlayingPlugin: ObservableObject, NotchPlugin {
         self.coordinator = coordinator
         cancellables.removeAll()
 
-        mediaService.$latestTrackChange
-            .compactMap { $0 }
+        mediaService.latestTrackChangeDidEmit
             .sink { [weak self] change in
                 self?.handleTrackChange(change)
             }
             .store(in: &cancellables)
 
-        mediaService.$currentTrack
+        mediaService.currentTrackDidChange
             .sink { [weak self] track in
                 self?.syncTrackWithCoordinator(track)
             }
             .store(in: &cancellables)
+        syncTrackWithCoordinator(mediaService.currentTrack)
 
         coordinator.registerExpandedSwipeHandler(for: id) { [weak self] direction in
             self?.handleExpandedSwipe(direction) ?? false
@@ -711,6 +801,7 @@ public final class NowPlayingPlugin: ObservableObject, NotchPlugin {
         trackInfoDismissTask?.cancel()
         trackInfoDismissTask = nil
         isShowingTrackInfo = false
+        lastSyncedSignature = nil
         mediaService.stop()
         cancellables.removeAll()
         coordinator?.unregisterExpandedSwipeHandler(for: id)
@@ -816,11 +907,43 @@ public final class NowPlayingPlugin: ObservableObject, NotchPlugin {
     }
 
     private func syncTrackWithCoordinator(_ track: NowPlayingTrack?) {
-        guard isEnabled, let coordinator else { return }
+        guard isEnabled, let coordinator else {
+            lastSyncedSignature = nil
+            return
+        }
         guard let track, (track.isPlaying || showWhenPaused) else {
+            let hiddenSignature = CoordinatorSyncSignature(
+                isVisible: false,
+                isPlaying: false,
+                trackIdentity: "",
+                artworkID: nil,
+                dominantColor: .clear,
+                isShowingTrackInfo: false,
+                themeStyle: themeStyle,
+                disableCompactWaveform: disableCompactWaveform,
+                auxiliaryAction: auxiliaryAction,
+                waveformIntensity: waveformIntensity
+            )
+            guard lastSyncedSignature != hiddenSignature else { return }
+            lastSyncedSignature = hiddenSignature
             coordinator.clearPersistentActivity(pluginID: id)
             return
         }
+
+        let signature = CoordinatorSyncSignature(
+            isVisible: true,
+            isPlaying: track.isPlaying,
+            trackIdentity: track.trackIdentity,
+            artworkID: track.artworkImage.map(ObjectIdentifier.init),
+            dominantColor: track.dominantColor,
+            isShowingTrackInfo: isShowingTrackInfo,
+            themeStyle: themeStyle,
+            disableCompactWaveform: disableCompactWaveform,
+            auxiliaryAction: auxiliaryAction,
+            waveformIntensity: waveformIntensity
+        )
+        guard signature != lastSyncedSignature else { return }
+        lastSyncedSignature = signature
 
         let leading = AnyView(
             CompactNowPlayingLeadingView(
